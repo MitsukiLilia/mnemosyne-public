@@ -156,7 +156,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 ${st.anchorsIn.length > 40 ? `<div class="mn-inj-line">……还有 ${st.anchorsIn.length - 40} 条</div>` : ''}
                 <p class="mn-hint">被筛掉的锚点(${st.anchorsOut.length}):</p>${st.anchorsOut.slice(0, 40).map(o => `<div class="mn-inj-line"><b>${WHY_LABEL[o.why] || o.why}</b> ${esc(anchorLineOf(o.id))}</div>`).join('') || '<div class="mn-inj-line">无</div>'}
                 ${st.anchorsOut.length > 40 ? `<div class="mn-inj-line">……还有 ${st.anchorsOut.length - 40} 条</div>` : ''}
-                <p class="mn-hint">召回的旧记录(${(st.recall || []).length}):</p>${(st.recall || []).map(r => `<div class="mn-inj-line"><b>${esc(r.range || '')}</b> ${esc(recallTitle(r.id))}<span class="mn-anchor-meta mn-inj-why">命中:${esc(r.hits.join('、'))}</span></div>`).join('') || '<div class="mn-inj-line">无</div>'}</div>`;
+                <p class="mn-hint">召回的旧记录(${(st.recall || []).length}):</p>${(st.recall || []).map(r => `<div class="mn-inj-line"><b>${esc(r.range || '')}</b> ${esc(recallTitle(r.id))}<span class="mn-anchor-meta mn-inj-why">命中:${esc(r.hits.join('、'))}${r.excerpt ? `·附原文 ${r.excerpt} 字` : ''}</span></div>`).join('') || '<div class="mn-inj-line">无</div>'}</div>`;
         }
         return html + '</section>';
     }
@@ -449,7 +449,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             <label class="mn-field"><span class="mn-field-label">记录语言</span>${selectHtml('recordLang', s.recordLang, [['zh', '简体中文'], ['ja', '日本語'], ['en', 'English']])}<span class="mn-hint">札记、长期记忆和注入给模型的标签用哪种语言写。正文是日语时选「日本語」,是英语时选「English」。已有的记录不会自动改写。</span></label>
             <label class="mn-field"><span class="mn-field-label">注入方式</span>${selectHtml('injectMode', s.injectMode, [['auto', '自动'], ['macro', '宏']])}${s.injectMode === 'macro' ? '<span class="mn-hint">已不再自动注入。把 <code>{{mnemosyne}}</code> 写进预设或角色卡里想放的位置,生成时会替换成长期记忆全文。</span>' : '<span class="mn-hint">自动 = 按下面的位置/深度/角色注入</span>'}</label>
             ${numField('anchorRecentFloors', '锚点参考的最近楼层数', s.anchorRecentFloors, { min: 1, max: 50, hint: '物品、数字、称呼、台词类锚点,相关词出现在这几层正文里才注入' })}
-            ${numField('recallMax', '召回旧记录条数', s.recallMax, { min: 0, max: 10, hint: '最近几层提到某段旧记录的关键词时,把那段原始记录带回来;0 = 关闭' })}
+            ${numField('recallMax', '召回旧记录条数', s.recallMax, { min: 0, max: 10, hint: '最近几层提到某段旧记录的关键词时,把那段记录带回来;你最新一楼点名的那段优先,并附上原楼层里含关键词的段落;0 = 关闭' })}
             ${numField('timelineInjectLines', '时间线注入条数', s.timelineInjectLines, { min: 0, max: 200, hint: '0 = 全部注入(默认);填数字则只注入最近这么多条,更早的交给前情' })}
             ${numField('injectWarnTokens', '注入偏长提醒线(tokens)', s.injectWarnTokens, { min: 1000, max: 200000, step: 500, hint: '上次注入超过它,首页的注入卡片会标黄' })}
             ${numField('injectBudgetPct', '预算(占上下文 %)', Math.round(s.injectBudgetRatio * 100), { min: 1, max: 80, hint: '超了先丢最旧的札记,再丢最旧的非伏笔锚点;分节不裁' })}

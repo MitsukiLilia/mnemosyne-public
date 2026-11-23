@@ -140,6 +140,9 @@ export const PEOPLE_HEADER = '以下是人物此刻的惯性方向,用来保持�
 export const RECALL_TITLE = '相关的旧记录';
 export const RECALL_HEADER = '以下是与眼下剧情相关的较早记录,保留了当时的细节,仅供回忆,不要复述。';
 
+/** 召回的旧记录后面附的原文摘录,每条一行,行首是这个标签。 */
+export const EXCERPT_LABEL = '  当时的原文:';
+
 export const MEMORY_HEADER = '以下是此前剧情的记忆(长期记忆与近期记录),按时间顺序,仅供参照,不要在回复中复述或提及这份记忆本身。';
 
 // ── 记录语言 ──
@@ -169,6 +172,7 @@ const LOCALES = {
             [MEMORY_HEADER, 'これまでの物語の記憶(長期記憶と最近の記録)を時系列で示す。参照用であり、返答の中でこの記憶そのものを繰り返したり、言及したりしないこと。'],
             [PEOPLE_HEADER, '以下は人物たちの今の向きを示す。行動の一貫性を保つために使い、復唱しない。変化の理由を本文で説明しない。古い状態が今も続いているとは限らず、新しく起きたことを優先する。'],
             [RECALL_HEADER, '以下は今の展開に関わる過去の記録で、当時の細部を残している。思い出すための参考であり、復唱しない。'],
+            [EXCERPT_LABEL, '  当時の本文:'],
         ],
         origin: '｜由来:', itemNow: '｜現状:', unconfirmed: '（未確認）',
         lean: '傾向$1', current: '現在$1', cause: '経緯$1', present: 'その場にいる人物$1',
@@ -184,6 +188,7 @@ const LOCALES = {
             [MEMORY_HEADER, 'Below is the memory of the story so far (long-term memory and recent records), in chronological order. It is for reference only; do not repeat it or mention the memory itself in your reply.'],
             [PEOPLE_HEADER, 'Below is where each character is currently heading, to keep their behavior consistent. Do not repeat it, and do not explain the reasons for a change in the prose. An older state may no longer hold; what happened most recently takes precedence.'],
             [RECALL_HEADER, 'Below are earlier records related to the current scene, kept with their original details. They are for recollection only; do not repeat them.'],
+            [EXCERPT_LABEL, '  Original text: '],
         ],
         origin: ' | Origin: ', itemNow: ' | Now: ', unconfirmed: ' (unconfirmed)',
         lean: 'Tendency: ', current: 'Currently: ', cause: 'Reason: ', present: 'Present: ',

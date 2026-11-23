@@ -3,15 +3,17 @@
 // 人物与关系只注入在场的和最近提到的;当前状态优先用比长期记忆更新的札记快照;每次构建顺带记一份统计(injectStats.last)。
 // 锚点筛选:伏笔、约定、推测没了结就始终注入;其余类别(含物品的来历与现状)只在 key(任一别名)出现于最近几层正文时注入;key 为空的只在锚点总数不多时注入。
 // 旧记录召回:最近几楼文本里出现了某个已折叠札记的关键词(本地索引,见 recall.js)就把它的原始记录带回;与锚点筛选共用同一份最近文本。
+//   用户最新一楼点名的札记排在前面,并从它覆盖的原楼层里摘出含那些词的段落附在后面(每则最多 EXCERPT_CHARS 字)。
 // 预算超了先丢召回的旧记录(得分最低的先丢),再丢最旧的札记,再丢最旧的非伏笔锚点;分节不裁。
 // 每条消息事件都会重算一次,代价只与「最近 N 楼文本 + 锚点数 + 召回词数」有关。
 
 import { peekData, maxContextSize, isStory, estimateTokens, resolveCapsule } from './state.js';
 import { getSettings, effectiveDepth } from './settings.js';
-import { MEMORY_HEADER, PEOPLE_HEADER, POINT_KINDS, SECTION_KEYS, SECTION_TITLES, ANCHOR_TITLE, RECALL_TITLE, RECALL_HEADER, localizeInjection } from './prompts.js';
+import { MEMORY_HEADER, PEOPLE_HEADER, POINT_KINDS, SECTION_KEYS, SECTION_TITLES, ANCHOR_TITLE, RECALL_TITLE, RECALL_HEADER, EXCERPT_LABEL, localizeInjection } from './prompts.js';
 import { PEOPLE_LIMIT, parsePeople, presentLine, selectPeople } from './people.js';
 import { activeAnchors, anchorLine, asText, keysOf, sectionsFromText } from './memory.js';
-import { selectRecall } from './recall.js';
+import { selectRecall, excerptOf, buildRecallIndex } from './recall.js';
+import { cleanMessageText } from './purify.js';
 
 export const INJECT_KEY = 'mnemosyne_memory';
 export const MACRO_NAME = 'mnemosyne';
@@ -79,6 +81,18 @@ function recentParts(ctx, n) {
     }
     return parts;
 }
+/** 最近 n 层剧情楼里,用户最新的那一楼的文本;没有则空串。 */
+function latestUserText(ctx, n) {
+    const chat = ctx.chat || [];
+    let left = Math.max(0, Math.floor(n));
+    for (let i = chat.length - 1; i >= 0 && left > 0; i--) {
+        const m = chat[i];
+        if (!isStory(ctx, m)) continue;
+        if (m.is_user) return typeof m.mes === 'string' ? m.mes : '';
+        left--;
+    }
+    return '';
+}
 const recentText = (ctx, n) => recentParts(ctx, n).join('\n');
 
 /**
@@ -121,13 +135,32 @@ function latestCapNow(data) {
     return '';
 }
 
-/** 召回的旧记录 → 注入行与统计;楼层范围解析不到就只写标题。 */
-function recallLines(ctx, picks) {
+const EXCERPT_CHARS = 1000;
+// 摘录按「札记范围指纹 + 点名的词」缓存:每条消息事件都会重算注入,原楼层的提纯不必每次重做。
+const EXCERPT_CACHE_MAX = 16;
+const excerptMemo = new Map();
+function excerptsFor(ctx, data, settings, cap, fi, ti, words) {
+    if (!words.length || fi < 0 || ti < fi) return [];
+    const key = `${cap.id}|${cap.rangeHash}|${settings.excludeTags || ''}|${words.join('\u0001')}`;
+    let out = excerptMemo.get(key);
+    if (!out) {
+        const texts = [];
+        for (let i = fi; i <= ti; i++) if (ctx.chat[i]) texts.push(cleanMessageText(ctx, ctx.chat[i], 1, settings.excludeTags));
+        out = excerptOf(texts, words, EXCERPT_CHARS, buildRecallIndex(data).df);
+        if (excerptMemo.size >= EXCERPT_CACHE_MAX) excerptMemo.clear();
+        excerptMemo.set(key, out);
+    }
+    return out;
+}
+
+/** 召回的旧记录 → 注入行与统计;楼层范围解析不到就只写标题。用户点名的札记后面附原文摘录。 */
+function recallLines(ctx, data, settings, picks) {
     return picks.map((r) => {
         const { fi, ti } = resolveCapsule(ctx, r.cap);
         const range = fi >= 0 && ti >= fi ? (fi === ti ? `#${fi + 1}` : `#${fi + 1}–${ti + 1}`) : '';
-        const line = `· ${range ? range + ' ' : ''}${r.cap.title ? r.cap.title + ':' : ''}${r.cap.text}`;
-        return { id: r.cap.id, range, hits: r.hits, line, tok: estimateTokens(line) + 1 };
+        const ex = excerptsFor(ctx, data, settings, r.cap, fi, ti, r.focus || []);
+        const line = [`· ${range ? range + ' ' : ''}${r.cap.title ? r.cap.title + ':' : ''}${r.cap.text}`, ...ex.map(t => EXCERPT_LABEL + t)].join('\n');
+        return { id: r.cap.id, range, hits: r.hits, excerpt: ex.reduce((a, t) => a + t.length, 0), line, tok: estimateTokens(line) + 1 };
     });
 }
 
@@ -167,7 +200,7 @@ export function buildInjection(ctx, settings) {
         now: nowText ? estimateTokens(nowText) : 0, timeline: sec?.toks.timeline || 0, open: sec?.toks.open || 0,
     };
     const secSum = Object.values(secTok).reduce((a, b) => a + b, 0);
-    let recall = Number(settings.recallMax) > 0 ? recallLines(ctx, selectRecall(data, settings.recallMax, getParts)) : [];
+    let recall = Number(settings.recallMax) > 0 ? recallLines(ctx, data, settings, selectRecall(data, settings.recallMax, getParts, () => latestUserText(ctx, Number(settings.anchorRecentFloors) || 8))) : [];
     if (!secSum && !anchors.length && !caps.length && !recall.length) return '';
 
     const budget = Math.floor(maxContextSize(ctx) * Math.max(0.01, Number(settings.injectBudgetRatio) || 0.25));
@@ -215,7 +248,7 @@ export function buildInjection(ctx, settings) {
     injectStats.last = {
         ts: Date.now(), tokens: Object.values(stat).reduce((a, b) => a + b, 0), parts: stat,
         peopleIn, peopleOut, anchorsIn: anchors.map(a => a.id), anchorsOut: rejected,
-        recall: recall.map(r => ({ id: r.id, range: r.range, hits: r.hits })),
+        recall: recall.map(r => ({ id: r.id, range: r.range, hits: r.hits, excerpt: r.excerpt })),
     };
     return localizeInjection(parts.join('\n'), settings.recordLang);
 }

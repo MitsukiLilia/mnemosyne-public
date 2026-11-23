@@ -2,7 +2,9 @@
 // 纯本地匹配,不调模型、不用向量:
 //   · 索引 = 已折叠且有正文的札记的候选词(cap.keys + 它 points 的 key 别名);按数据变化缓存,数据不变不重建;
 //   · 太常见的词(出现在超过 25% 的已折叠札记里,且这类札记不少于 8 个)整体丢掉,防止主要人物名每轮都命中;
-//   · 匹配只看「最近几楼文本」(与锚点筛选共用同一次取文本),命中词按单层楼缓存。
+//   · 匹配只看「最近几楼文本」(与锚点筛选共用同一次取文本),命中词按单层楼缓存;
+//   · 用户最新一楼亲口提到的少见词分量更重,并且保底占一条名额:长回复里顺带出现的词再多,也挤不掉用户点名要的那一段;
+//   · 被用户点名的札记,另从它覆盖的原楼层里摘出含那些词的段落(excerptOf),补上札记没记下的细节。
 
 import { keysOf } from './memory.js';
 
@@ -13,6 +15,10 @@ const COMMON_RATIO = 0.25;
 const COMMON_MIN_CAPS = 8;
 const RARE_SHARE = 3;        // 只被 1～3 则札记共享的词算 2 分
 const MIN_SCORE = 2;
+const FOCUS_RARE = 6;        // 用户最新一楼提到的少见词:一个顶三个
+const EXCERPT_AFTER = 2;     // 摘录:命中的那一行 + 紧跟的至多两行(标题行的内容常在下一行)
+const EXCERPT_WINDOW = 240;  // 带上后续行以后超过这个字数就不再往后带
+const AMBIENT_RATIO = 0.5;   // 最近其余楼层里过半都出现的词是「一直在场」的词(主角名之类),不算用户点名
 
 const cache = new WeakMap();
 
@@ -63,29 +69,81 @@ function hitsOfPart(idx, text) {
 }
 
 /**
- * 选出要召回的旧记录:[{ cap, score, hits: [命中的词] }],得分高的在前,同分更早的在前,最多 max 条。
- * 得分 = 命中的不同词数,只被 1～3 则札记共享的词算 2 分;得分 ≥ 2 才入选。
- * getParts 返回最近几层楼的文本数组(与锚点筛选共用同一次取文本)。
+ * 选出要召回的旧记录:[{ cap, score, hits: [命中的词], focus: [其中用户最新一楼提到的少见词] }],最多 max 条。
+ * 得分 = 命中的不同词数,只被 1～3 则札记共享的词算 2 分;这类词若出现在用户最新一楼里、又不是最近楼层里一直在场的词,算 6 分(用户点名)。得分 ≥ 2 才入选。
+ * 排序:得分高的在前,同分更早的在前;用户点名分最高的那一则保底排第一。
+ * getParts 返回最近几层楼的文本数组(与锚点筛选共用同一次取文本);getFocus 返回用户最新一楼的文本(可不给)。
  */
-export function selectRecall(data, max, getParts) {
+export function selectRecall(data, max, getParts, getFocus) {
     const n = Math.floor(Number(max) || 0);
     if (n <= 0 || !data?.capsules?.length) return [];
     const idx = buildRecallIndex(data);
     if (!idx.entries.length) return [];
     const hits = new Set();
-    for (const text of getParts()) if (text) for (const w of hitsOfPart(idx, text)) hits.add(w);
+    const parts = getParts();
+    for (const text of parts) if (text) for (const w of hitsOfPart(idx, text)) hits.add(w);
     if (!hits.size) return [];
+    const focusText = getFocus ? String(getFocus() || '') : '';
+    const focusHits = new Set();
+    if (focusText) {
+        const others = parts.filter(t => t && t !== focusText);
+        for (const w of hitsOfPart(idx, focusText)) {
+            if (idx.df.get(w) > RARE_SHARE) continue;
+            const seen = others.filter(t => hitsOfPart(idx, t).includes(w)).length;
+            if (others.length >= 2 && seen >= others.length * AMBIENT_RATIO) continue;
+            focusHits.add(w);
+        }
+    }
     const out = [];
     idx.entries.forEach((e, order) => {
-        let score = 0;
-        const matched = [];
+        let score = 0, fscore = 0;
+        const matched = [], focus = [];
         for (const w of e.words) {
             if (!hits.has(w)) continue;
             matched.push(w);
-            score += idx.df.get(w) <= RARE_SHARE ? 2 : 1;
+            if (focusHits.has(w)) { focus.push(w); score += FOCUS_RARE; fscore += FOCUS_RARE; }
+            else score += idx.df.get(w) <= RARE_SHARE ? 2 : 1;
         }
-        if (score >= MIN_SCORE) out.push({ cap: e.cap, score, hits: matched, order });
+        if (score >= MIN_SCORE) out.push({ cap: e.cap, score, fscore, hits: matched, focus, order });
     });
     out.sort((a, b) => b.score - a.score || a.order - b.order);
+    let top = null;
+    for (const r of out) if (r.fscore && (!top || r.fscore > top.fscore)) top = r;
+    if (top && out[0] !== top) { out.splice(out.indexOf(top), 1); out.unshift(top); }
     return out.slice(0, n);
+}
+
+/**
+ * 从原楼层文本里摘出含指定词的段落:返回 [摘录...](按原文顺序,每条是一行或相邻几行拼成的一句)。
+ * texts 是这则札记覆盖的各楼正文;words 是用户点名的词;budget 是总字数上限。
+ * 每处命中取那一行加紧跟的至多两行(不超过 EXCERPT_WINDOW 字),相邻的并成一段;含的词越少见、越多的段落先占预算。
+ */
+export function excerptOf(texts, words, budget, df) {
+    const ws = (words || []).filter(Boolean);
+    let left = Math.floor(Number(budget) || 0);
+    if (!ws.length || left <= 0) return [];
+    const lines = [];
+    for (const t of texts || []) for (const l of String(t || '').split('\n')) { const s = l.trim(); if (s) lines.push(s); }
+    const wins = [];
+    for (let i = 0; i < lines.length; i++) {
+        const found = ws.filter(w => lines[i].includes(w));
+        if (!found.length) continue;
+        let end = i, size = lines[i].length;
+        while (end < lines.length - 1 && end < i + EXCERPT_AFTER && size + lines[end + 1].length <= EXCERPT_WINDOW) { end++; size += lines[end].length; }
+        const last = wins[wins.length - 1];
+        if (last && i <= last.end + 1) { last.end = Math.max(last.end, end); for (const w of found) last.words.add(w); }
+        else wins.push({ start: i, end, words: new Set(found) });
+    }
+    const weight = (win) => { let s = 0; for (const w of win.words) s += 1 / (df?.get(w) || 1); return s; };
+    const ranked = wins.map(w => ({ ...w, score: weight(w), text: lines.slice(w.start, w.end + 1).join(' ') }))
+        .sort((a, b) => b.score - a.score || a.start - b.start);
+    const kept = [];
+    for (const w of ranked) {
+        if (w.text.length > left) {
+            if (!kept.length) { kept.push({ ...w, text: w.text.slice(0, left) + '…' }); left = 0; }
+            continue;
+        }
+        kept.push(w); left -= w.text.length;
+    }
+    return kept.sort((a, b) => a.start - b.start).map(w => w.text);
 }

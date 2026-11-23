@@ -1992,6 +1992,22 @@ T('T33b M4 防失忆:关键词召回', async () => {
     chat[chat.length - 1].mes = '旅店9号 钥匙9';
     v = inject.refreshInject(ctxNow());
     check('T33.11d 未折叠札记不进召回', inject.injectStats.last.recall.length === 0);
+    // 用户点名的札记附原文摘录;不是用户楼提到的不附
+    {
+        const capX = caps.filter(c => c.folded)[3], rx = idxOfCap(capX);
+        const keep = chat[rx.fi].mes;
+        chat[rx.fi].mes = '铺垫一行\n旅店4号的招牌写着:\n「今夜客满」\n别的事';
+        chat.push({ is_user: true, name: 'User', mes: '还记得旅店4号吗', extra: {} });
+        v = inject.refreshInject(ctxNow());
+        check('T33.11e 用户点名:札记后附原文摘录,统计里有字数', v.includes('  当时的原文:旅店4号的招牌写着: 「今夜客满」 别的事') && inject.injectStats.last.recall[0].id === capX.id && inject.injectStats.last.recall[0].excerpt > 0, v.slice(-400));
+        S({ recordLang: 'ja' }); v = inject.refreshInject(ctxNow());
+        check('T33.11f 记录语言为日语时摘录标签换成日语', v.includes('  当時の本文:旅店4号の'.slice(0, 9)) && !v.includes('当时的原文'), v.slice(-300));
+        S({ recordLang: 'zh' });
+        chat[chat.length - 1].is_user = false;
+        v = inject.refreshInject(ctxNow());
+        check('T33.11g 不是用户楼提到的:只带札记,不附原文', inject.injectStats.last.recall[0]?.id === capX.id && !v.includes('当时的原文') && !inject.injectStats.last.recall[0].excerpt, v.slice(-300));
+        chat.pop(); chat[rx.fi].mes = keep;
+    }
 
     // 预算:最先丢召回
     chat[chat.length - 1].mes = '旅店3号 钥匙3';
@@ -2018,6 +2034,26 @@ T('T33b M4 防失忆:关键词召回', async () => {
         check('T33.13c 共享 4 则札记的词算 1 分:只命中一个不够,两个才够', sel('共甲').length === 0 && sel('共甲 共乙').length === 4 && sel('共甲 共乙').join() === 's0,s1,s2,s3');
         check('T33.13d 超过 25% 的词(8/20)被丢,命中它也不召回', sel('常见').length === 0 && !recallMod.buildRecallIndex(dd).words.includes('常见'));
         eq('T33.13e 少于 8 个已折叠札记时不做常见词排除', recallMod.buildRecallIndex({ capsules: Array.from({ length: 5 }, (_, i) => mk(i, ['都有', `独${i}`])) }).words.includes('都有'), true);
+    }
+
+    // 用户点名:最新一楼提到的少见词加权并保底一条名额;一直在场的词不算点名;原文摘录
+    {
+        const mk = (i, keys) => ({ id: `f${i}`, folded: true, text: `正文${i}`, keys, points: [] });
+        const dd = { capsules: [mk(0, ['图鉴', '清单']), mk(1, ['甲1', '甲2', '甲3', '甲4']), mk(2, ['乙1', '乙2', '乙3', '乙4', '乙5', '乙6', '乙7', '乙8']), mk(3, ['主角', '丙1'])] };
+        const longReply = '甲1 甲2 甲3 甲4 乙1 乙2 乙3 乙4 乙5 乙6 乙7 乙8';
+        const run = (focus, others, max = 1) => recallMod.selectRecall(dd, max, () => [focus, ...others], () => focus);
+        eq('T33.15a 不给用户楼时照旧:长回复里词多的排第一', recallMod.selectRecall(dd, 1, () => ['图鉴', longReply])[0].cap.id, 'f2');
+        const r1 = run('图鉴', [longReply]);
+        check('T33.15b 用户只点名一个词,也保底排第一(对手得分更高)', r1[0].cap.id === 'f0' && r1[0].focus.join() === '图鉴' && r1[0].score < 16, JSON.stringify(r1.map(r => [r.cap.id, r.score])));
+        const r2 = run('图鉴 清单', [longReply], 3);
+        eq('T33.15c 点名的在前,其余按得分', r2.map(r => r.cap.id).join(), 'f0,f2,f1');
+        const r3 = run('主角 丙1', ['主角来了', '主角走了', '主角又来了'], 3);
+        check('T33.15d 最近其余楼层过半都有的词不算点名', r3[0].focus.join() === '丙1' && r3[0].hits.includes('主角'), JSON.stringify(r3.map(r => r.focus)));
+        const ex = recallMod.excerptOf(['开头一行\n\n『清单其一\n　去海边看海』\n写完了\n' + '无关的长段落'.repeat(50) + '\n\n图鉴放在最底下', '第二楼\n又提到清单'], ['图鉴', '清单'], 1000, new Map([['图鉴', 3], ['清单', 1]]));
+        check('T33.15e 摘录:命中行带上紧跟的行(内容在下一行也能带回),长段落不带,按原文顺序', ex.length >= 2 && ex[0].startsWith('『清单其一') && ex[0].includes('去海边看海') && ex[ex.length - 1].includes('又提到清单') && !ex.join().includes('无关的长段落'), JSON.stringify(ex));
+        const exB = recallMod.excerptOf(['图鉴甲' + '啊'.repeat(40) + '\n\n' + '长'.repeat(300) + '\n\n清单乙' + '呀'.repeat(40)], ['图鉴', '清单'], 60, new Map([['图鉴', 3], ['清单', 1]]));
+        check('T33.15f 摘录超预算:更少见的词所在段落先留', exB.length === 1 && exB[0].startsWith('清单乙'), JSON.stringify(exB));
+        eq('T33.15g 没有点名的词:不摘录', recallMod.excerptOf(['图鉴'], [], 1000).length, 0);
     }
 
     // 性能:1000 楼 + 200 个全部折叠的札记(带 keys)
