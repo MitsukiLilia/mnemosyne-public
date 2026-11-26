@@ -38,9 +38,9 @@ export function sanitizeOrigins(text, valid) {
     }).join('\n');
 }
 
-/** 「在场」那一行(现场快照里);没有返回空串。 */
+/** 「在场」那一行(现场快照里);没有返回空串。记录语言是日语时模型常写成「在場:」,一并认。 */
 export function presentLine(nowText) {
-    const m = String(nowText || '').match(/^\s*在场(?:人物|人员)?\s*[:：]\s*(.*)$/m);
+    const m = String(nowText || '').match(/^\s*在[场場](?:人物|人员)?\s*[:：]\s*(.*)$/m);
     return m ? m[1] : '';
 }
 

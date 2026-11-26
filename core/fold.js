@@ -11,7 +11,7 @@ import {
     beginEvent, countTokens, coverage, ensureData, idIndex, isStory, liveMeta, peekData, rangeHash, resolveCapsule, scheduleSave,
 } from './state.js';
 import { getSettings } from './settings.js';
-import { generateJson, generateText, llmOptsFrom } from './llm.js';
+import { endsCleanly, generateJson, generateText, llmOptsFrom } from './llm.js';
 import { cleanMessageText, ensureRegexEngine } from './purify.js';
 import { PROMPT_ANCHOR_TIDY, PROMPT_CHAPTER_MERGE, PROMPT_FOLD_MERGE, PROMPT_FOLD_POLISH, SECTION_KEYS, SECTION_TITLES } from './prompts.js';
 import { sanitizeOrigins } from './people.js';
@@ -187,11 +187,12 @@ export function normalizeResolved(raw, validIds) {
 }
 
 /**
- * 润色后本地核对:草稿里出现过的锚点关键词(及称呼类的原句)润色稿里必须都还在,且不能比草稿短太多。
+ * 润色后本地核对:草稿里出现过的锚点关键词(及称呼类的原句)润色稿里必须都还在,不能比草稿短太多,结尾要正常收住(断在半句 = 输出被截断)。
  * 返回 null = 通过,否则返回原因。
  */
 export function checkPolish(draft, polished, anchors, ratio = 0.6) {
     if (polished.length < draft.length * ratio) return '润色稿比草稿短太多';
+    if (!endsCleanly(polished)) return '润色稿像是被截断了';
     for (const a of anchors) {
         for (const k of keysOf(a)) if (draft.includes(k) && !polished.includes(k)) return `润色稿丢了「${k}」`;
         if (a.k === '称呼' && a.t && draft.includes(a.t) && !polished.includes(a.t)) return `润色稿丢了「${a.t}」`;
@@ -266,7 +267,7 @@ const PRELUDE_TAIL = 800;
 
 /**
  * 篇章合计超过 preludeBudget 时,把最早的两篇合成一篇(每次折叠最多一次,不循环)。
- * 合并稿过本地核对(两篇里出现过的锚点关键词都还在、不短于两篇合计的一半);不过或请求失败,两篇原样保留并提示。
+ * 合并稿过本地核对(两篇里出现过的锚点关键词都还在、不短于两篇合计的一半、结尾正常收住);不过或请求失败,两篇原样保留并提示。
  * 过期(聊天换了、长期记忆在等待期间被改)静默放弃。成功返回 true。
  */
 async function mergeOldestChapters(ctx, data, settings, opts, meta) {
@@ -310,7 +311,7 @@ export async function foldNow(ctx) {
     const batch = unfolded.slice(0, Math.max(1, Math.floor(unfolded.length / 2)));
     const batchIds = new Set(batch.map(c => c.id));
     const meta = ctx.chatMetadata;
-    const opts = llmOptsFrom(settings);
+    const opts = llmOptsFrom(ctx, settings);
     beginEvent(ctx);
 
     const oldMem = data.memory;
@@ -529,7 +530,7 @@ export async function tidyAnchors(ctx) {
     const oldMem = data?.memory;
     if (!oldMem) throw new Error('还没有长期记忆');
     const meta = ctx.chatMetadata;
-    const opts = llmOptsFrom(settings);
+    const opts = llmOptsFrom(ctx, settings);
     beginEvent(ctx);
     const anchors = activeAnchors(data);
     if (!anchors.length) return { resolved: 0, batches: 0, partial: false };

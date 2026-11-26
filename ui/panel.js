@@ -2,8 +2,8 @@
 // 面板关着时不渲染、不订阅 DOM、不跑任何更新;状态变化通过 bus 订阅,开着才重绘(rAF 合并)。
 
 import { beginEvent, peekData, resolveCapsule, scheduleSave, summary } from '../core/state.js';
-import { activeAnchors, anchorLine, retiredAnchors, sectionsFromText } from '../core/memory.js';
-import { getSettings, saveSettings, DEFAULT_SETTINGS } from '../core/settings.js';
+import { activeAnchors, anchorLine, estimateTokens, retiredAnchors, sectionsFromText } from '../core/memory.js';
+import { getSettings, saveSettings, currentPresetName, effectiveRecordLang, DEFAULT_SETTINGS } from '../core/settings.js';
 import { pushNotice, status, subscribe } from '../core/bus.js';
 import { clearChatData, clearSkipped, countPending, foldNowExclusive, kick, rewriteCapsule, setSource, skippedList, startBackfill, stopBackfill, tidyAnchorsExclusive } from '../core/recorder.js';
 import { editableMemoryText, restoreAnchor, retireAnchor, saveMemoryText, undoFold, undoableCount, unfoldedTokens } from '../core/fold.js';
@@ -182,14 +182,29 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         }
 
         const noteRow = (kind, ico, main, small = '', extra = '') => `<div class="mn-note${kind ? ' mn-note-' + kind : ''}"><span class="mn-note-ico">${ico}</span><div class="mn-note-body">${main}${small ? `<small>${small}</small>` : ''}${extra}</div></div>`;
-        let notes = '';
+        // 失败相关的条目(记录失败、折叠失败、被模型拒绝)单独一组,放在统计卡正下方:出了事一打开就看得到
+        let fails = '';
         if (status.error) {
-            notes += noteRow('err', I.ICON_WARN, `<b>最近一次失败</b><p>${esc(status.error.msg)}</p>`, `${fmtTime(status.error.ts)} · 修好连接后点「${failed ? '继续补建' : '补建历史'}」或等下一条消息再试`);
+            const tip = status.error.truncated
+                ? '调高「设置 → 生成模型」里的单次输出上限,再点「补建历史」'
+                : `修好连接后点「${failed ? '继续补建' : '补建历史'}」或等下一条消息再试`;
+            fails += noteRow('err', I.ICON_WARN, `<b>最近一次记录失败</b><p>${esc(status.error.msg)}</p>`, `${fmtTime(status.error.ts)} · ${tip}`);
         }
+        const fe = status.foldError;
+        if (fe) {
+            const tip = (fe.truncated
+                ? '调高「设置 → 生成模型」里的单次输出上限,再点「立即折叠」'
+                : '可以点「立即折叠」重试;反复出现的话换一个生成模型')
+                + (fe.paused ? ' · 已连续失败 2 次,自动折叠暂停,点「立即折叠」或改设置后恢复' : '');
+            const canFold = !status.busy && !!data?.capsules.some(x => !x.folded);
+            fails += noteRow('err', I.ICON_WARN, `<b>长期记忆折叠失败</b><p>${esc(fe.msg)}</p>`, `${fmtTime(fe.ts)} · ${tip}`,
+                `<div class="mn-links"><button class="mn-link" data-action="fold-now" ${canFold ? '' : 'disabled'}>${I.ICON_FOLD}<span>立即折叠</span></button></div>`);
+        }
+        let notes = '';
         const skipped = skippedList(c);
         if (skipped.length) {
             const ranges = skipped.slice(0, 6).map(it => it.fi === it.ti ? `第 ${it.fi + 1} 楼` : `第 ${it.fi + 1}–${it.ti + 1} 楼`).join('、') + (skipped.length > 6 ? ` 等 ${skipped.length} 处` : '');
-            notes += noteRow('err', I.ICON_WARN, `<b>有 ${skipped.length} 轮被模型拒绝,没有记录</b><p>${esc(ranges)}。这些楼不会被隐藏,主模型仍能看到原文;可以手动写进长期记忆,或换个模型后重试。</p>`, esc(skipped[skipped.length - 1].reason), `<div class="mn-links"><button class="mn-link" data-action="retry-skipped">${I.ICON_REFRESH}<span>清除标记并重试</span></button></div>`);
+            fails += noteRow('err', I.ICON_WARN, `<b>有 ${skipped.length} 轮被模型拒绝,没有记录</b><p>${esc(ranges)}。这些楼不会被隐藏,主模型仍能看到原文;可以手动写进长期记忆,或换个模型后重试。</p>`, esc(skipped[skipped.length - 1].reason), `<div class="mn-links"><button class="mn-link" data-action="retry-skipped">${I.ICON_REFRESH}<span>清除标记并重试</span></button></div>`);
         }
         const hiddenNow = data?.hiddenIds?.length || 0;
         if (!s.enabled && hiddenNow) {
@@ -205,10 +220,12 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             notes += noteRow('', I.ICON_CHECK, `<p>${esc(n.msg)}</p>`, fmtTime(n.ts));
         }
         if (notes) notes = `<div class="mn-notes">${notes}</div>`;
+        if (fails) fails = `<div class="mn-notes mn-notes-fail">${fails}</div>`;
 
         const bigCls = `mn-big${bf.running ? ' running' : ''}`;
         const showTrack = bf.running;
         return `${statCard(c)}
+        ${fails}
         ${divider()}
         ${sourceCard(c, src)}
         ${divider()}
@@ -423,6 +440,10 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         const profiles = c.ConnectionManagerRequestService?.getSupportedProfiles?.() || [];
         const ca = s.customApi;
         const models = ui.models;
+        // 记录语言按预设各记一份:显示的是当前预设下生效的那个
+        const presetName = currentPresetName(c);
+        const langLabel = !presetName ? '记录语言'
+            : `记录语言(当前预设:${esc(presetName)}${Object.prototype.hasOwnProperty.call(s.presetLang, presetName) ? '' : ' · 沿用上次的选择'})`;
         return `${pageHead('设置', `Mnemosyne ${esc(globalThis.__MNEMO_VERSION || '')}`)}
         <section class="mn-group">
             <div class="mn-srow"><div class="mn-lead"><span class="mn-lead-label mn-lead-label-s">启用</span>${dots}${switchHtml('set-enabled', s.enabled, '启用')}</div><div class="mn-row-sub">关闭后不记录、不注入</div></div>
@@ -446,7 +467,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             <label class="mn-field"><span class="mn-field-label">位置</span>${selectHtml('injectPosition', s.injectPosition, [[1, '聊天内'], [0, '主提示词之后'], [2, '主提示词之前']])}</label>
             ${numField('injectDepth', '深度', s.injectDepth ?? '', { min: 0, max: 200, placeholder: `跟随保留楼层数(${s.reserve})`, hint: '仅「聊天内」有效;留空 = 等于保留楼层数' })}
             <label class="mn-field"><span class="mn-field-label">角色</span>${selectHtml('injectRole', s.injectRole, [[0, 'system'], [1, 'user'], [2, 'assistant']])}</label>
-            <label class="mn-field"><span class="mn-field-label">记录语言</span>${selectHtml('recordLang', s.recordLang, [['zh', '简体中文'], ['ja', '日本語'], ['en', 'English']])}<span class="mn-hint">札记、长期记忆和注入给模型的标签用哪种语言写。正文是日语时选「日本語」,是英语时选「English」。已有的记录不会自动改写。</span></label>
+            <label class="mn-field"><span class="mn-field-label">${langLabel}</span>${selectHtml('recordLang', effectiveRecordLang(c, s), [['zh', '简体中文'], ['ja', '日本語'], ['en', 'English']])}<span class="mn-hint">札记、长期记忆和注入给模型的标签用哪种语言写。正文是日语时选「日本語」,是英语时选「English」。按预设各记一份,切换预设后自动跟着换。已有的记录不会自动改写。</span></label>
             <label class="mn-field"><span class="mn-field-label">注入方式</span>${selectHtml('injectMode', s.injectMode, [['auto', '自动'], ['macro', '宏']])}${s.injectMode === 'macro' ? '<span class="mn-hint">已不再自动注入。把 <code>{{mnemosyne}}</code> 写进预设或角色卡里想放的位置,生成时会替换成长期记忆全文。</span>' : '<span class="mn-hint">自动 = 按下面的位置/深度/角色注入</span>'}</label>
             ${numField('anchorRecentFloors', '锚点参考的最近楼层数', s.anchorRecentFloors, { min: 1, max: 50, hint: '物品、数字、称呼、台词类锚点,相关词出现在这几层正文里才注入' })}
             ${numField('recallMax', '召回旧记录条数', s.recallMax, { min: 0, max: 10, hint: '最近几层提到某段旧记录的关键词时,把那段记录带回来;你最新一楼点名的那段优先,并附上原楼层里含关键词的段落;0 = 关闭' })}
@@ -456,6 +477,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         </section>
         <section class="mn-group">${secHead('生成模型')}
             <label class="mn-field"><span class="mn-field-label">连接</span>${selectHtml('profileId', s.profileId, [['', '跟随酒馆当前连接'], ...profiles.map(p => [p.id, p.name])])}<span class="mn-hint">指定 Connection Profile 后,记录和折叠不占用主连接</span></label>
+            ${numField('maxOutputTokens', '单次输出上限(max_tokens)', s.maxOutputTokens, { min: 1024, max: 1000000, hint: '每次请求允许模型输出的最大 token 数,模型的思考也算在内。带思考的模型折叠长记忆时需要比较大的额度,太小会被截断。所用模型不接受这么大的值时,按它的实际上限调低。' })}
             <div class="mn-srow"><div class="mn-lead"><span class="mn-lead-label mn-lead-label-s">独立 API</span>${dots}${switchHtml('set-capi', ca.enabled, '独立 API')}</div><div class="mn-row-sub">OpenAI 兼容端点,优先于上面的连接</div></div>
             <label class="mn-field"><span class="mn-field-label">Base URL</span><input class="mn-input" type="text" data-capi="baseUrl" value="${esc(ca.baseUrl)}" placeholder="https://…/v1" spellcheck="false"></label>
             <label class="mn-field"><span class="mn-field-label">API Key</span><input class="mn-input" type="password" data-capi="apiKey" value="${esc(ca.apiKey)}" autocomplete="off"></label>
@@ -545,7 +567,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 if (cap) {
                     cap.title = root.querySelector('[data-edit="title"]').value.trim();
                     cap.text = root.querySelector('[data-edit="text"]').value.trim();
-                    cap.tokens = Math.ceil(cap.text.length * 0.9);
+                    cap.tokens = estimateTokens(cap.title ? `${cap.title}:${cap.text}` : cap.text); // 和记录时一样,标题也算进去
                     scheduleSave(c); refreshInject(c);
                 }
                 ui.editingCap = null; render(); return;
@@ -628,7 +650,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 return;
             }
             case 'set-fab': s.showFab = !s.showFab; saveSettings(c); onSettingsChanged?.(); render(); return;
-            case 'set-capi': s.customApi.enabled = !s.customApi.enabled; saveSettings(c); render(); return;
+            case 'set-capi': s.customApi.enabled = !s.customApi.enabled; saveSettings(c); onSettingsChanged?.(); render(); return;
             case 'fetch-models': {
                 ui.models = { loading: true, list: ui.models.list, error: '' }; render();
                 try {
@@ -639,7 +661,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 }
                 render(); return;
             }
-            case 'pick-model': s.customApi.model = el.dataset.model; saveSettings(c); render(); return;
+            case 'pick-model': s.customApi.model = el.dataset.model; saveSettings(c); onSettingsChanged?.(); render(); return;
         }
     }
 
@@ -647,7 +669,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         const c = ctx();
         const s = getSettings(c);
         const t = e.target;
-        if (t.dataset.capi) { s.customApi[t.dataset.capi] = t.value.trim(); saveSettings(c); return; }
+        if (t.dataset.capi) { s.customApi[t.dataset.capi] = t.value.trim(); saveSettings(c); onSettingsChanged?.(); return; }
         if (t.dataset.excl) { // 勾选 ⇄ 手动输入框同步:都落在 excludeTags 上
             const list = parseExcludeTags(s.excludeTags);
             const k = list.indexOf(t.dataset.excl);
@@ -670,6 +692,12 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             if (!Number.isFinite(v)) v = def;
             v = Math.min(Number(t.max) || v, Math.max(Number(t.min) || 0, Math.floor(v)));
             s[key] = v; t.value = v;
+        } else if (key === 'recordLang') {
+            // 同时记到当前预设名下和「上次选的」:预设改名、另存成新版本后,新名字沿用这次的选择
+            const name = currentPresetName(c);
+            if (name) s.presetLang[name] = t.value;
+            s.recordLang = t.value;
+            redraw = true;
         } else if (['injectPosition', 'injectRole'].includes(key)) {
             s[key] = Number(t.value);
         } else {

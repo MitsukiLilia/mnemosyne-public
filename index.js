@@ -5,17 +5,17 @@ import {
     syncRefs, verifyAfter, verifyAll, verifyFloor, ensureData, floorId,
 } from './core/state.js';
 import { getSettings, saveSettings } from './core/settings.js';
-import { kick, perf, config as recorderConfig, setGenerating, resetRecorderRuntime, whenIdle } from './core/recorder.js';
+import { kick, perf, config as recorderConfig, setGenerating, resetRecorderRuntime, whenIdle, noteRollback, resumeAutoFold } from './core/recorder.js';
 import * as recorder from './core/recorder.js';
 import * as fold from './core/fold.js';
 import * as hide from './core/hide.js';
 import * as inject from './core/inject.js';
-import { status, emitChange, pushNotice } from './core/bus.js';
+import { status, emitChange, pushNotice, subscribe } from './core/bus.js';
 import { createPanel } from './ui/panel.js';
 import { ICON_MENU } from './ui/icons.js';
 
 // 自报家门:排查「更新了却在跑旧码」时,控制台比对版本号即知真伪。
-export const MNEMO_VERSION = '0.5.7';
+export const MNEMO_VERSION = '0.5.8';
 globalThis.__MNEMO_VERSION = MNEMO_VERSION;
 console.info(`[Mnemosyne] v${MNEMO_VERSION} 已加载`);
 
@@ -48,6 +48,7 @@ function handleVerify(ctx, res, label) {
         pushNotice(`第 ${Math.max(1, n)} 楼在长期记忆覆盖范围内被改动,可手动编辑长期记忆`);
     }
     for (const msg of res.notices) pushNotice(msg);
+    if (res.rolledBack) noteRollback(); // 长期记忆回退了:恢复成未折叠的札记可能又超阈值,让自动记录顺带重新折叠
     scheduleSave(ctx);
     inject.refreshInject(ctx);
     kick(ctx);
@@ -112,7 +113,11 @@ function onChatChanged() {
     kick(ctx);
     emitChange();
 }
-function onGenStart(type, params, dryRun) { if (!dryRun) setGenerating(true); }
+function onGenStart(type, params, dryRun) {
+    if (dryRun) return;
+    setGenerating(true);
+    inject.refreshInject(getCtx()); // 记录语言跟预设走:切完预设直接重新生成时,注入标签的语言也要是新的
+}
 function onGenEnd() { setGenerating(false); kick(getCtx()); }
 
 // ── 悬浮球 ──
@@ -120,11 +125,13 @@ function ensureFab() {
     const ctx = getCtx();
     const s = getSettings(ctx);
     if (!s.showFab) { fab?.remove(); fab = null; return; }
-    if (fab) return;
+    if (fab) { fab.dataset.theme = s.theme; return; }
     fab = document.createElement('div');
     fab.id = 'mnemosyne-fab';
+    fab.dataset.theme = s.theme; // 角标的颜色按日夜主题定(auto 时由 style.css 的媒体查询决定)
     fab.title = 'Mnemosyne';
     fab.innerHTML = ICON_MENU;
+    syncFabAlert();
     if (Number.isFinite(s.fabTop)) fab.style.top = s.fabTop + 'px';
     document.body.appendChild(fab);
     let drag = null;
@@ -144,9 +151,15 @@ function ensureFab() {
     fab.addEventListener('pointercancel', () => { drag = null; });
 }
 
+/** 悬浮球角标:有记录失败或折叠失败时亮一个小圆点(面板关着也看得到)。订阅 bus,只切一个 class。 */
+function syncFabAlert() {
+    fab?.classList.toggle('mn-alert', !!(status.error || status.foldError));
+}
+
 let wasEnabled = null;
 function onSettingsChanged() {
     const ctx = getCtx();
+    resumeAutoFold(); // 改了设置(换模型、调上限……):自动折叠要是暂停着,恢复
     const enabled = !!getSettings(ctx).enabled;
     ensureFab();
     if (enabled && wasEnabled === false && peekData(ctx)) {
@@ -162,6 +175,7 @@ function onSettingsChanged() {
 
 function main() {
     panel = createPanel({ getCtx, onSettingsChanged });
+    subscribe(syncFabAlert);
     const ctx = getCtx();
     wasEnabled = !!getSettings(ctx).enabled;
     const { eventSource, eventTypes: ev } = ctx;
@@ -205,5 +219,5 @@ export const api = {
     get panel() { return panel; },
     recorder, fold, hide, inject, status, perf, recorderConfig, whenIdle, stateStats,
     ensureData, onChatChanged,
-    handlers: { onReceived, onSent, onFloorChanged, onDeleted, onChatChanged },
+    handlers: { onReceived, onSent, onFloorChanged, onDeleted, onChatChanged, onSettingsChanged },
 };

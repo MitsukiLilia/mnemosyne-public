@@ -19,7 +19,7 @@ import { capsulePrompt } from './prompts.js';
 import { keysOf, normalizeKeys, normalizePoints, normalizeShifts, normalizeNow } from './memory.js';
 import { extractRound, normalizeSource, sourceOf } from './extract.js';
 import { clueBlock, prescanClues } from './prescan.js';
-import { status, emitChange, setError } from './bus.js';
+import { status, emitChange, setError, setFoldError } from './bus.js';
 import { foldNow, foldWhileNeeded, needsFold, tidyAnchors } from './fold.js';
 import { refreshInject, injectStats } from './inject.js';
 import { hideRange, restoreAll } from './hide.js';
@@ -33,6 +33,38 @@ let autoWanted = false;
 let kickTimer = null;
 let genStartedAt = 0;
 let ctxRef = null;
+
+// ── 自动折叠的节制(都是运行时变量,不存档) ──
+// 折叠请求很大。失败后要是每次收到回复都再撞一遍,就是每楼白发一条大请求。所以:
+//   只在有理由时试 —— 这一趟新写了札记,或校验时长期记忆回退过(foldWanted);
+//   失败自己接住,不打断记录;连续失败 FOLD_FAIL_LIMIT 次后暂停,等用户点「立即折叠」、改设置或换聊天再恢复。
+export const FOLD_FAIL_LIMIT = 2;
+let foldFails = 0;
+let foldWanted = false;
+
+/** 校验时长期记忆回退了(index.js 通知):下一次自动记录顺带重新折叠,不等新札记。 */
+export function noteRollback() { foldWanted = true; }
+
+/** 设置变更后调用:连续失败计数清零,自动折叠恢复。 */
+export function resumeAutoFold() {
+    foldFails = 0;
+    if (status.foldError?.paused) { status.foldError.paused = false; emitChange(); }
+}
+
+/** 自动折叠(自动记录、补建历史共用):失败记进 status.foldError,不往外抛。返回折叠的札记数。 */
+async function tryAutoFold(ctx) {
+    if (foldFails >= FOLD_FAIL_LIMIT || !needsFold(ctx)) return 0;
+    try {
+        const n = await foldWhileNeeded(ctx);
+        if (n) { foldFails = 0; setFoldError(null); }
+        return n;
+    } catch (err) {
+        foldFails++;
+        console.warn('[Mnemosyne] 自动折叠失败', err);
+        setFoldError(err, foldFails >= FOLD_FAIL_LIMIT);
+        return 0;
+    }
+}
 
 // ── 生成状态(酒馆正在生成时别抢) ──
 
@@ -256,7 +288,7 @@ async function recordSafely(ctx, rounds, run) {
     for (let attempt = 0; attempt < 2; attempt++) {
         try {
             const n = await recordBatch(ctx, rounds);
-            if (n) { run.streak = 0; run.recent = []; }
+            if (n) { run.streak = 0; run.recent = []; run.wrote = true; } // wrote:这一趟真的写了札记(被跳过的轮不算)
             return n;
         } catch (e) {
             err = e;
@@ -298,7 +330,7 @@ async function recordBatch(ctx, rounds) {
     const user = batchText + clueBlock(batchText);
     const tB = performance.now();
     const maxPoints = maxPointsOf(settings);
-    const parsed = await generateJson(ctx, capsulePrompt(maxPoints), user, llmOptsFrom(settings));
+    const parsed = await generateJson(ctx, capsulePrompt(maxPoints), user, llmOptsFrom(ctx, settings));
     const tC = performance.now();
     const items = normalizeCapsules(parsed, rounds.length, maxPoints);
     if (!items.length) throw new Error('模型没有返回可用的记录');
@@ -477,7 +509,7 @@ async function pump() {
                         setError(null);
                         if (!n) break;
                         status.extract.extracted += n;
-                        if (needsFold(ctx)) await foldWhileNeeded(ctx);
+                        await tryAutoFold(ctx);
                         if (isGenerating()) { autoWanted = true; break; }
                         continue;
                     }
@@ -493,10 +525,10 @@ async function pump() {
                 setError(null);
                 if (!added) break;
                 if (extract) status.extract.llm += pack.length;
-                if (needsFold(ctx)) await foldWhileNeeded(ctx);
+                if (run.wrote) { run.wrote = false; await tryAutoFold(ctx); } // 只在新写了札记时折叠:单纯收到回复、重新生成、打开聊天都不触发
                 if (isGenerating()) { autoWanted = true; break; }
             }
-            if (!isGenerating() && needsFold(ctx)) await foldWhileNeeded(ctx); // 删楼回退后阈值又够了:不等新消息,直接重新折叠
+            if (!isGenerating() && foldWanted) { foldWanted = false; await tryAutoFold(ctx); } // 删楼回退后阈值又够了:不等新札记,重新折叠一次
         } catch (err) {
             console.warn('[Mnemosyne] 自动记录失败', err);
             setError(err); // 失败不重试轰炸:标记失败,等下一次事件或手动再试
@@ -521,7 +553,8 @@ export async function whenIdle(timeoutMs = 8000) {
 export function resetRecorderRuntime() {
     clearTimeout(kickTimer); kickTimer = null; autoWanted = false;
     status.backfill = { running: false, stopRequested: false, done: 0, batch: 0, batches: 0, coveredTo: -1, finished: false };
-    status.backlog = 0; status.error = null; status.notices = []; status.extract = { extracted: 0, llm: 0 };
+    status.backlog = 0; status.error = null; status.foldError = null; status.notices = []; status.extract = { extracted: 0, llm: 0 };
+    foldFails = 0; foldWanted = false;
 }
 
 // ── 补建历史 ──
@@ -567,7 +600,7 @@ export async function startBackfill(ctx) {
                         if (!n) { outcome = 'stale'; break; }
                         status.extract.extracted += n;
                         bf.done++;
-                        if (needsFold(ctx)) await foldWhileNeeded(ctx);
+                        await tryAutoFold(ctx);
                         continue;
                     }
                     pack = packRounds(ctx, w.rounds, s)[0];
@@ -583,7 +616,7 @@ export async function startBackfill(ctx) {
                 if (!added) { outcome = 'stale'; break; }
                 if (src.mode === 'extract') status.extract.llm += pack.length;
                 bf.done++;
-                if (needsFold(ctx)) await foldWhileNeeded(ctx); // 攒够阈值就顺手折叠,不让札记堆几百个
+                await tryAutoFold(ctx); // 攒够阈值就顺手折叠,不让札记堆几百个;折叠失败不打断补建
             }
             if (outcome === 'finished') { bf.finished = true; status.backlog = 0; }
         } catch (err) {
@@ -638,7 +671,7 @@ export async function rewriteCapsule(ctx, capId) {
                 return { ok: true };
             }
         }
-        const parsed = await generateJson(ctx, capsulePrompt(maxPoints), batchText + clueBlock(batchText), llmOptsFrom(settings));
+        const parsed = await generateJson(ctx, capsulePrompt(maxPoints), batchText + clueBlock(batchText), llmOptsFrom(ctx, settings));
         const items = normalizeCapsules(parsed, rounds.length, maxPoints);
         if (!items.length) throw new Error('模型没有返回可用的记录');
         const text = items.map(i => i.text).join('');
@@ -698,11 +731,20 @@ export async function tidyAnchorsExclusive(ctx) {
     return await runExclusive('tidy', async () => await tidyAnchors(ctx));
 }
 
-/** 手动立即折叠(长期记忆页的按钮)。 */
+/** 手动立即折叠(长期记忆页、首页折叠失败条的按钮)。先把连续失败计数清零再试:成功清掉折叠报错,失败照常记录、计数。 */
 export async function foldNowExclusive(ctx) {
     ctxRef = ctx;
     return await runExclusive('fold', async () => {
-        return await foldNow(ctx);
+        foldFails = 0;
+        try {
+            const r = await foldNow(ctx);
+            if (r?.folded) setFoldError(null);
+            return r;
+        } catch (err) {
+            foldFails++;
+            setFoldError(err, foldFails >= FOLD_FAIL_LIMIT);
+            throw err;
+        }
     });
 }
 

@@ -12,3 +12,14 @@
 }
 #mnemosyne-fab:active { opacity: 1; }
 #mnemosyne-fab svg { width: 22px; height: 22px; pointer-events: none; }
+
+/* 角标:有记录失败或折叠失败时亮。纯色小圆点,颜色与面板的 danger 色一致(日间 / 夜间各一个);描边用来和球身分开。 */
+#mnemosyne-fab.mn-alert::after {
+    content: ''; position: absolute; top: -1px; right: -1px;
+    width: 10px; height: 10px; border-radius: 50%;
+    background: #A24B5A; border: 2px solid #FFFFFF; pointer-events: none;
+}
+#mnemosyne-fab[data-theme="night"].mn-alert::after { background: #F29AAE; border-color: #0E0B0D; }
+@media (prefers-color-scheme: dark) {
+    #mnemosyne-fab:not([data-theme="day"]).mn-alert::after { background: #F29AAE; border-color: #0E0B0D; }
+}

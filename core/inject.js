@@ -8,7 +8,7 @@
 // 每条消息事件都会重算一次,代价只与「最近 N 楼文本 + 锚点数 + 召回词数」有关。
 
 import { peekData, maxContextSize, isStory, estimateTokens, resolveCapsule } from './state.js';
-import { getSettings, effectiveDepth } from './settings.js';
+import { getSettings, effectiveDepth, effectiveRecordLang } from './settings.js';
 import { MEMORY_HEADER, PEOPLE_HEADER, POINT_KINDS, SECTION_KEYS, SECTION_TITLES, ANCHOR_TITLE, RECALL_TITLE, RECALL_HEADER, EXCERPT_LABEL, localizeInjection } from './prompts.js';
 import { PEOPLE_LIMIT, parsePeople, presentLine, selectPeople } from './people.js';
 import { activeAnchors, anchorLine, asText, keysOf, sectionsFromText } from './memory.js';
@@ -250,7 +250,7 @@ export function buildInjection(ctx, settings) {
         peopleIn, peopleOut, anchorsIn: anchors.map(a => a.id), anchorsOut: rejected,
         recall: recall.map(r => ({ id: r.id, range: r.range, hits: r.hits, excerpt: r.excerpt })),
     };
-    return localizeInjection(parts.join('\n'), settings.recordLang);
+    return localizeInjection(parts.join('\n'), effectiveRecordLang(ctx, settings));
 }
 
 /** 宏的输出:与自动注入同一份文本;插件关闭时为空。 */

@@ -213,5 +213,5 @@ export function localizeInjection(text, lang) {
         .replace(KIND_RE, (m, k) => `[${L.kinds[k]}] `)
         .replace(/｜来历:/g, L.origin).replace(/｜现状:/g, L.itemNow).replace(/（未证实）$/gm, L.unconfirmed)
         .replace(label('倾向'), L.lean).replace(label('当前'), L.current).replace(label('来由'), L.cause)
-        .replace(label('在场(?:人物|人员)?'), L.present);
+        .replace(label('在[场場](?:人物|人员)?'), L.present);
 }

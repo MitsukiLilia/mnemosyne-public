@@ -23,7 +23,9 @@ export const DEFAULT_SETTINGS = {
     timelineInjectLines: 0,  // 时间线注入条数;0 = 全部(时间线像目录,默认整条带上;存储本身折叠时封顶 30 行)
     injectWarnTokens: 12000, // 上次注入超过它,首页的注入卡片标黄
     excludeTags: '',
-    recordLang: 'zh',        // 记录语言:'zh' 简体中文 / 'ja' 日语 / 'en' 英语(正文是日语、英语时用;记录和注入的标签都跟着换)
+    recordLang: 'zh',        // 记录语言:'zh' 简体中文 / 'ja' 日语 / 'en' 英语(正文是日语、英语时用;记录和注入的标签都跟着换)。也是「上次选的语言」,没单独记过的预设沿用它
+    presetLang: {},          // { <预设名>: 'zh' | 'ja' | 'en' }:记录语言按预设各记一份
+    maxOutputTokens: 65500,  // 单次输出上限(max_tokens);模型的思考也算在内,带思考的模型折叠长记忆时需要比较大的额度
     profileId: '',
     customApi: { enabled: false, baseUrl: '', apiKey: '', model: '' },
     showFab: true,
@@ -45,7 +47,21 @@ export function getSettings(ctx) {
     for (const k of Object.keys(DEFAULT_SETTINGS.customApi)) {
         if (cur.customApi[k] === undefined) cur.customApi[k] = DEFAULT_SETTINGS.customApi[k];
     }
+    if (!cur.presetLang || typeof cur.presetLang !== 'object' || Array.isArray(cur.presetLang)) cur.presetLang = {};
     return cur;
+}
+
+/** 酒馆当前选中的预设名;取不到返回空串。 */
+export function currentPresetName(ctx) {
+    try { return String(ctx.getPresetManager?.()?.getSelectedPresetName?.() || ''); } catch { return ''; }
+}
+
+const RECORD_LANGS = ['zh', 'ja', 'en'];
+/** 生效的记录语言:当前预设名下记过就用它,否则用上次选的(s.recordLang)。每次用的时候现取,不监听预设切换。 */
+export function effectiveRecordLang(ctx, s) {
+    const name = currentPresetName(ctx);
+    const own = name && s.presetLang && Object.prototype.hasOwnProperty.call(s.presetLang, name) ? s.presetLang[name] : '';
+    return RECORD_LANGS.includes(own) ? own : (s.recordLang || 'zh');
 }
 
 export function saveSettings(ctx) {

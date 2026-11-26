@@ -1,10 +1,59 @@
 import { langNote } from './prompts.js';
+import { effectiveRecordLang } from './settings.js';
+import { pushNotice } from './bus.js';
 
 // 模型调用:独立 API > 指定 Connection Profile > 酒馆当前连接(裸调用)。
 // 裸调用带防污染卫兵:发送前酒馆会广播 CHAT_COMPLETION_PROMPT_READY,别的扩展可能借它向所有请求
 // 注入自家指令。这里在该事件上挂最后一个监听,只认领本次请求的 system/user 两条消息,把外来消息剔掉。
 
-const RESPONSE_BUDGET = 16384;
+// 单次输出上限来自设置(maxOutputTokens)。带思考的模型,思考也算在这个额度里,所以默认给得很大;
+// 有的模型不接受这么大的值、直接回 400:那时降到 FALLBACK_BUDGET 重发一次(只降这一级)。
+const MIN_BUDGET = 1024;
+const FALLBACK_BUDGET = 16384;
+/** 上限规整:非数字或小于 1024 时按 1024。 */
+export function normalizeMaxTokens(v) {
+    const n = Math.floor(Number(v));
+    return Number.isFinite(n) && n >= MIN_BUDGET ? n : MIN_BUDGET;
+}
+/** 降级记忆(只在本页面会话内,不存档):from = 被模型拒绝过的那个上限值。设置项改成别的值后自动作废。做成对象是为了测试台能清。 */
+export const outputFallback = { from: null };
+
+const TRUNCATED_MSG = '输出被截断:模型的思考和正文加起来超过了单次输出上限。请到「设置 → 生成模型」调高单次输出上限';
+function truncatedError() {
+    const err = new Error(TRUNCATED_MSG);
+    err.truncated = true;
+    return err;
+}
+
+/**
+ * 解析失败的输出是不是「写到一半被截断」:从第一个 { 起扫一遍,跳过字符串字面量(处理转义),
+ * 扫完时还停在字符串里、或括号没有配平 → 截断。第一个对象已经闭合就不算(那是别的原因解析不了)。
+ * 不能只看有没有 }:输出里有内层对象,断在后半截的数组里时,前面早就出现过 } 了。
+ */
+export function looksTruncatedJson(raw) {
+    const s = String(raw ?? '').trim().replace(/^```[a-z]*\s*/i, '');
+    const start = s.indexOf('{');
+    if (start < 0) return false;
+    let depth = 0, inStr = false;
+    for (let i = start; i < s.length; i++) {
+        const ch = s[i];
+        if (inStr) {
+            if (ch === '\\') i++;            // 转义:跳过下一个字符
+            else if (ch === '"') inStr = false;
+            continue;
+        }
+        if (ch === '"') inStr = true;
+        else if (ch === '{' || ch === '[') depth++;
+        else if (ch === '}' || ch === ']') { depth--; if (depth <= 0) return false; }
+    }
+    return inStr || depth > 0;
+}
+
+/** 一段文字的结尾是不是正常收住了:最后一个非空白字符是句末标点,或收尾的引号、括号。润色稿、合并稿用它判断有没有被截断。 */
+const END_OK_RE = /[。！？.!?…」』”"’'）)》〉—―]$/;
+export function endsCleanly(text) {
+    return END_OK_RE.test(String(text ?? '').trimEnd());
+}
 
 /** 宽容 JSON 解析:剥代码围栏、剥前后杂文,失败返回 null。 */
 export function parseLenientJson(raw) {
@@ -61,7 +110,7 @@ export async function fetchCustomApiModels(customApi) {
 
 // 部分网关无视 stream:false 强行回 SSE:收到 SSE 就逐行拼出全文。
 function parseSseText(text) {
-    let out = '';
+    let out = '', finish = '';
     for (const line of text.split('\n')) {
         const l = line.trim();
         if (!l.startsWith('data:')) continue;
@@ -70,12 +119,13 @@ function parseSseText(text) {
         try {
             const j = JSON.parse(payload);
             out += j?.choices?.[0]?.delta?.content ?? j?.choices?.[0]?.message?.content ?? '';
+            finish = j?.choices?.[0]?.finish_reason || finish;
         } catch { /* 跳过坏行 */ }
     }
-    return out;
+    return { out, finish };
 }
 
-async function callCustomApi(customApi, systemPrompt, userContent, responseLength) {
+async function callCustomApi(customApi, systemPrompt, userContent, maxTokens) {
     const res = await fetch(buildChatEndpoint(customApi.baseUrl), {
         method: 'POST',
         headers: {
@@ -85,19 +135,22 @@ async function callCustomApi(customApi, systemPrompt, userContent, responseLengt
         body: JSON.stringify({
             model: customApi.model,
             messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }],
-            max_tokens: responseLength || RESPONSE_BUDGET,
+            max_tokens: maxTokens,
             stream: false,
         }),
     });
     if (!res.ok) throw new Error(`独立 API HTTP ${res.status}`);
     const text = await res.text();
-    if (text.trimStart().startsWith('data:')) return parseSseText(text);
-    try {
-        const data = JSON.parse(text);
-        return data?.choices?.[0]?.message?.content ?? '';
-    } catch {
-        throw new Error('独立 API 返回了无法解析的响应');
+    // finish_reason = length:服务商明说了是输出额度用完(思考把额度吃光时正文可能是空的),直接按截断报
+    if (text.trimStart().startsWith('data:')) {
+        const sse = parseSseText(text);
+        if (sse.finish === 'length') throw truncatedError();
+        return sse.out;
     }
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error('独立 API 返回了无法解析的响应'); }
+    if (data?.choices?.[0]?.finish_reason === 'length') throw truncatedError();
+    return data?.choices?.[0]?.message?.content ?? '';
 }
 
 // ── 裸调用防污染卫兵 ──
@@ -113,14 +166,37 @@ function onPromptReady(eventData) {
     }
 }
 
-export async function callLLM(ctx, systemPrompt, userContent, { profileId, customApi, responseLength } = {}) {
+const BAD_REQUEST_RE = /Bad Request|\b400\b/i;
+// 酒馆的 generateRaw 失败时可能抛普通对象({ error: { message } }),不是 Error
+const errMessage = (err) => (typeof err === 'string' ? err : String(err?.message || err?.error?.message || ''));
+
+/**
+ * 发一次请求。400 且这次的上限大于 16384 → 用 16384 原样重发一次:
+ * 成功就记住(本页面会话内之后都按 16384 发)并提示一次;仍失败把第二次的错误抛出去,由调用方照常分类。
+ */
+export async function callLLM(ctx, systemPrompt, userContent, opts = {}) {
+    const want = normalizeMaxTokens(opts.maxOutputTokens);
+    if (outputFallback.from !== null && outputFallback.from !== want) outputFallback.from = null; // 设置项改过了:忘掉上次的降级
+    const limit = outputFallback.from === want ? FALLBACK_BUDGET : want;
+    try {
+        return await sendOnce(ctx, systemPrompt, userContent, opts, limit);
+    } catch (err) {
+        if (limit <= FALLBACK_BUDGET || !BAD_REQUEST_RE.test(errMessage(err))) throw err;
+        const out = await sendOnce(ctx, systemPrompt, userContent, opts, FALLBACK_BUDGET);
+        outputFallback.from = want;
+        pushNotice(`模型不接受 ${want} 的输出上限,本次起按 ${FALLBACK_BUDGET} 发送。可在「设置 → 生成模型」里调低单次输出上限`);
+        return out;
+    }
+}
+
+async function sendOnce(ctx, systemPrompt, userContent, { profileId, customApi }, maxTokens) {
     if (customApi?.enabled && customApi.baseUrl && customApi.model) {
-        return await callCustomApi(customApi, systemPrompt, userContent, responseLength);
+        return await callCustomApi(customApi, systemPrompt, userContent, maxTokens);
     }
     if (profileId && ctx.ConnectionManagerRequestService) {
         const messages = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }];
         const constructed = ctx.ConnectionManagerRequestService.constructPrompt(messages, profileId);
-        const result = await ctx.ConnectionManagerRequestService.sendRequest(profileId, constructed, responseLength || RESPONSE_BUDGET);
+        const result = await ctx.ConnectionManagerRequestService.sendRequest(profileId, constructed, maxTokens);
         return result?.content ?? '';
     }
     const ev = ctx.eventTypes?.CHAT_COMPLETION_PROMPT_READY ?? ctx.event_types?.CHAT_COMPLETION_PROMPT_READY;
@@ -131,19 +207,23 @@ export async function callLLM(ctx, systemPrompt, userContent, { profileId, custo
         rawGuards.add(guard);
     }
     try {
-        return await ctx.generateRaw({ prompt: userContent, systemPrompt, responseLength: responseLength || RESPONSE_BUDGET });
+        return await ctx.generateRaw({ prompt: userContent, systemPrompt, responseLength: maxTokens });
     } finally {
         if (guard) rawGuards.delete(guard); // 只撤自己那把
     }
 }
 
-/** 取 JSON:解析失败才重试一次;调用本身失败(网络/鉴权)直接抛,不轰炸。 */
+/**
+ * 取 JSON:解析失败才重试一次;调用本身失败(网络/鉴权)直接抛,不轰炸。
+ * 解析失败是因为输出被截断时不重试:同样的请求再发一遍只会断在同一个地方,白花一次大请求。
+ */
 export async function generateJson(ctx, systemPrompt, userContent, opts) {
     const sys = systemPrompt + langNote(opts?.lang);
     for (let i = 0; i < 2; i++) {
         const raw = await callLLM(ctx, sys, userContent, opts);
         const parsed = parseLenientJson(raw);
         if (parsed) return parsed;
+        if (looksTruncatedJson(raw)) throw truncatedError();
     }
     throw new Error('模型返回的内容无法解析成 JSON');
 }
@@ -156,7 +236,10 @@ export async function generateText(ctx, systemPrompt, userContent, opts) {
     return s;
 }
 
-/** 从设置里取模型连接选项。 */
-export function llmOptsFrom(settings) {
-    return { profileId: settings.profileId || null, customApi: settings.customApi, lang: settings.recordLang || 'zh' };
+/** 从设置里取模型连接选项。记录语言按当前预设现取(见 settings.js 的 effectiveRecordLang),所以要 ctx。 */
+export function llmOptsFrom(ctx, settings) {
+    return {
+        profileId: settings.profileId || null, customApi: settings.customApi,
+        lang: effectiveRecordLang(ctx, settings), maxOutputTokens: normalizeMaxTokens(settings.maxOutputTokens),
+    };
 }

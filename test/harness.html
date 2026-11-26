@@ -104,7 +104,12 @@ const fx = { batchFail: false, mergeFail: false, polishFail: false, garbage: fal
     calls: { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0 }, onBatch: null, seen: new Map(), llmMs: 0, delay: 0,
     seq: 0, pointsFn: null, resolveFn: null, draft: null, polishFn: null, lastBatch: '', lastMerge: '', lastSystem: '', lastPolish: '',
     shiftsFn: null, nowFn: null, mergeExtra: null, keysFn: null,
-    chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '' };
+    chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '',
+    maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null };
+// v0.5.8:当前预设名(记录语言跟预设走)、toastr.warning 记录
+const world = { presetName: '' };
+const toasts = [];
+window.toastr = { info() {}, warning(msg, title) { toasts.push({ msg, title }); } };
 
 function extraOf(grp) {
     const o = {};
@@ -119,10 +124,12 @@ function fakePoints(grp) {
     return [{ k: '台词', t: `「第${q}句的话」`, key: '' }, { k: '物品', t: `第${q}号物品`, key: `物${q}号` }];
 }
 
-async function generateRaw({ prompt, systemPrompt }) {
+async function generateRaw({ prompt, systemPrompt, responseLength }) {
     const t0 = performance.now();
     try {
         if (fx.delay) await new Promise(r => setTimeout(r, fx.delay));
+        fx.maxSeen.push(responseLength);
+        if (fx.reject400Above != null && responseLength > fx.reject400Above) throw { error: { message: 'Bad Request' } }; // 模型不接受这么大的输出上限
         if (systemPrompt.includes('剧情记录员')) {
             fx.calls.batch++;
             fx.lastBatch = prompt; fx.lastSystem = systemPrompt;
@@ -134,6 +141,7 @@ async function generateRaw({ prompt, systemPrompt }) {
             if (fx.blockFloor != null && new RegExp(`楼${fx.blockFloor}(?!\\d)`).test(prompt)) throw { error: { message: 'Bad Request' } };
             if (fx.emptyOnce > 0) { fx.emptyOnce--; throw new Error('No message generated'); }
             if (fx.garbage) return '这不是 JSON';
+            if (fx.batchRaw != null) return fx.batchRaw;
             const caps = [];
             if (fx.mergePairs) {
                 for (let i = 0; i < rounds.length; i += 2) {
@@ -149,6 +157,7 @@ async function generateRaw({ prompt, systemPrompt }) {
             fx.calls.merge++;
             fx.lastMerge = prompt;
             if (fx.mergeFail) throw new Error('mock: 合并请求失败');
+            if (fx.mergeRaw != null) return fx.mergeRaw;
             const n = (prompt.match(/^\d+\. /gm) || []).length;
             return JSON.stringify({ prelude: fx.draft ?? `草稿:合并了${n}条记录。`, people: '人物甲:与人物乙相识\n人物乙:同行', now: '地点:站台\n在场:人物甲、人物乙', timeline: '先到站\n后同行', open: '约定尚未兑现', resolved: fx.resolveFn ? fx.resolveFn(prompt) : [], ...(fx.mergeExtra ? fx.mergeExtra(prompt) : {}) });
         }
@@ -187,6 +196,7 @@ function makeCtx() {
         setExtensionPrompt(key, value, position, depth, scan, role) { ext.last = { key, value, position, depth, scan, role }; ext.calls++; },
         getTokenCountAsync: async (t) => estTok(t), generateRaw,
         ConnectionManagerRequestService: undefined,
+        getPresetManager: () => ({ getSelectedPresetName: () => world.presetName }),
         macros: { register(name, opts) { macroReg[name] = opts; } },
     };
 }
@@ -204,6 +214,8 @@ const prescanMod = await import('../core/prescan.js');
 const extractMod = await import('../core/extract.js');
 const peopleMod = await import('../core/people.js');
 const purifyMod = await import('../core/purify.js');
+const llmMod = await import('../core/llm.js');
+const busMod = await import('../core/bus.js');
 api.recorderConfig.kickDelay = 0;
 
 const ctxNow = () => makeCtx();
@@ -242,8 +254,10 @@ async function resetWorld(opts = {}) {
     counters.saves = 0; ext.last = null; ext.calls = 0;
     Object.assign(fx, { blockAll: false, blockFloor: null, emptyOnce: 0, batchFail: false, mergeFail: false, polishFail: false, garbage: false, mergePairs: false, onBatch: null, delay: 0,
         pointsFn: null, resolveFn: null, draft: null, polishFn: null, lastBatch: '', lastMerge: '', lastPolish: '', shiftsFn: null, nowFn: null, mergeExtra: null, keysFn: null,
-        chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '' });
+        chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '',
+        maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null });
     fx.calls = { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0 }; fx.seen = new Map(); fx.llmMs = 0;
+    world.presetName = ''; toasts.length = 0; llmMod.outputFallback.from = null;
     S({ foldThreshold: 1e9, autoRecord: true, ...opts }); // 插件默认关自动记录(装上不擅自花 token);断言按「已开启」写,这里显式打开
     floorSeq = 0;
     await eventSource.emit(eventTypes.CHAT_CHANGED, 'chat-' + Math.random());
@@ -1747,7 +1761,7 @@ const recallMod = await import('../core/recall.js');
 const chapMod = await import('../core/chapters.js');
 const promptsMod = await import('../core/prompts.js');
 const sec33 = (txt, from, to) => txt.split(from)[1].split(to)[0];
-const longDraft = (n, tag = '') => tag + '甲'.repeat(n - tag.length);
+const longDraft = (n, tag = '') => tag + '甲'.repeat(n - tag.length - 1) + '。'; // 以句号收尾:v0.5.8 起断在半句的润色稿、合并稿会被当作截断
 
 /** 1000 楼 + 200 个全部折叠的札记(带正文、keys、points);基准和 T33.13 共用。 */
 function seedBigChat({ recall = true } = {}) {
@@ -2162,6 +2176,402 @@ T('T33c M4 防失忆:锚点出处与整理锚点', async () => {
     check('T33.19 提取模式:无 key 的伏笔点不产生空 keys 字段', data().capsules.length > 0 && data().capsules.every(c => !('keys' in c)));
 });
 
+// ── v0.5.8:输出上限、截断识别、折叠不空转、记录语言跟预设 ──
+
+T('T34 截断判断(纯函数)', async () => {
+    const f = llmMod.looksTruncatedJson;
+    eq('T34.1 完整 JSON 不算截断', f('{"capsules":[{"rounds":[1],"text":"甲到了车站。"}]}'), false);
+    eq('T34.2 断在字符串中间', f('{"capsules":[{"rounds":[1],"text":"甲到了车'), true);
+    eq('T34.3 断在内层对象之后的数组中间(前面已经出现过 })', f('{"capsules":[{"rounds":[1],"text":"甲"},{"rounds":[2],'), true);
+    eq('T34.4 带代码围栏的完整 JSON 不算截断', f('```json\n{"prelude":"甲把怀表交给乙。","resolved":[]}\n```'), false);
+    eq('T34.4b 带代码围栏、断在中间', f('```json\n{"prelude":"甲把怀表交给乙。","resolved":[{"id":"a"'), true);
+    eq('T34.5 空串不算截断', f(''), false);
+    eq('T34.6 字符串里含花括号、方括号不影响配平', f('{"text":"他说:{[还没完","n":1}'), false);
+    eq('T34.6b 字符串里含转义引号', f('{"text":"他说:\\"走吧\\"","n":1}'), false);
+    eq('T34.6c 断在转义引号之后(仍在字符串里)', f('{"text":"他说:\\"走吧\\"然后'), true);
+    eq('T34.7 没有花括号的文字不算截断', f('这不是 JSON'), false);
+    check('T34.8 结尾判断:句末标点、收尾引号括号算收住,半句不算', llmMod.endsCleanly('甲到了车站。') && llmMod.endsCleanly('乙说:「走吧」\n') && llmMod.endsCleanly('He left.') && llmMod.endsCleanly('(完)')
+        && !llmMod.endsCleanly('甲到了车') && !llmMod.endsCleanly('甲到了车站,') && !llmMod.endsCleanly(''));
+    eq('T34.9 上限规整:非数字或小于 1024 按 1024', [llmMod.normalizeMaxTokens('abc'), llmMod.normalizeMaxTokens(100), llmMod.normalizeMaxTokens(undefined), llmMod.normalizeMaxTokens(65500), llmMod.normalizeMaxTokens('32000')].join(), '1024,1024,1024,65500,32000');
+    eq('T34.10 默认单次输出上限 65500', settingsMod.DEFAULT_SETTINGS.maxOutputTokens, 65500);
+});
+
+T('T35 截断:不重试、报错带 truncated、归为 hard', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    await loadHistory(6);
+    const opts = () => llmMod.llmOptsFrom(ctxNow(), S({}));
+    fx.batchRaw = '{"capsules":[{"rounds":[1],"title":"记录","text":"甲到了车';
+    let err = null;
+    try { await llmMod.generateJson(ctxNow(), '你是剧情记录员', '【第1轮】\n甲:到了', opts()); } catch (e) { err = e; }
+    eq('T35.1 截断只发 1 次请求(不重试)', fx.calls.batch, 1);
+    check('T35.2 报错带 truncated,文字指向单次输出上限', err?.truncated === true && err.message.includes('输出被截断') && err.message.includes('单次输出上限'), err?.message);
+    eq('T35.3 截断报错归为 hard(不拆批、不当空回复重试)', recorder.classifyError(err), 'hard');
+    // 走完整的补建:整批只发 1 次,首页的记录失败带 truncated
+    fx.calls.batch = 0;
+    const r = await backfillAll();
+    check('T35.4 补建遇到截断:停下、只发 1 次、不拆批', r.outcome === 'failed' && fx.calls.batch === 1 && data().capsules.length === 0, `${r.outcome} batch=${fx.calls.batch}`);
+    check('T35.5 status.error 带 truncated', status.error?.truncated === true && status.error.msg.includes('输出被截断'), JSON.stringify(status.error));
+    // 空串不算截断:照旧重试一次,再失败报「无法解析」
+    fx.batchRaw = ''; fx.calls.batch = 0; err = null;
+    try { await llmMod.generateJson(ctxNow(), '你是剧情记录员', '【第1轮】\n甲:到了', opts()); } catch (e) { err = e; }
+    check('T35.6 正文为空串:重试一次,报「无法解析」,不带 truncated', fx.calls.batch === 2 && !err?.truncated && err.message.includes('无法解析'), `batch=${fx.calls.batch} ${err?.message}`);
+    eq('T35.6b 「无法解析」仍归为 empty', recorder.classifyError(err), 'empty');
+    // 不是截断的坏输出(第一个对象已闭合):照旧重试
+    fx.batchRaw = '{"capsules":[{"rounds":[1],"text":"甲到了车站。"},]}'; fx.calls.batch = 0; err = null; // 多了个逗号:括号是配平的,不是截断
+    try { await llmMod.generateJson(ctxNow(), '你是剧情记录员', 'x', opts()); } catch (e) { err = e; }
+    check('T35.6c 第一个对象已闭合的坏输出不算截断:照旧重试一次', fx.calls.batch === 2 && !err?.truncated, `batch=${fx.calls.batch}`);
+    fx.batchRaw = null;
+    // 独立 API:finish_reason = length 当作截断(正文为空也算)
+    const realFetch = window.fetch;
+    let posts = 0, lastBody = null;
+    const reply = { body: null };
+    window.fetch = async (url, init) => { posts++; lastBody = JSON.parse(init.body); return { ok: true, status: 200, text: async () => reply.body }; };
+    try {
+        const capi = { enabled: true, baseUrl: 'http://mock.invalid/v1', apiKey: '', model: 'mock-model' };
+        const o = { ...opts(), customApi: capi };
+        reply.body = JSON.stringify({ choices: [{ finish_reason: 'length', message: { content: '' } }] });
+        err = null;
+        try { await llmMod.generateJson(ctxNow(), 'sys', 'user', o); } catch (e) { err = e; }
+        check('T35.7 独立 API finish_reason=length、正文为空:当作截断,只发 1 次', posts === 1 && err?.truncated === true, `posts=${posts} ${err?.message}`);
+        eq('T35.7b 独立 API 的 max_tokens 用设置值', lastBody.max_tokens, 65500);
+        reply.body = JSON.stringify({ choices: [{ finish_reason: 'length', message: { content: '{"capsules":[{"rounds":[1],"text":"甲' } }] });
+        posts = 0; err = null;
+        try { await llmMod.generateJson(ctxNow(), 'sys', 'user', o); } catch (e) { err = e; }
+        check('T35.8 独立 API finish_reason=length、正文断在中间:截断,只发 1 次', posts === 1 && err?.truncated === true);
+        reply.body = JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] });
+        const good = await llmMod.generateJson(ctxNow(), 'sys', 'user', o);
+        check('T35.9 独立 API 正常结束:照常解析', good.ok === true);
+    } finally { window.fetch = realFetch; }
+});
+
+T('T36 400 自动降一级(只降到 16384)', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    const call = () => llmMod.callLLM(ctxNow(), 'sys', 'user', llmMod.llmOptsFrom(ctxNow(), S({})));
+    eq('T36.0 前置:上限 65500', S({}).maxOutputTokens, 65500);
+    fx.reject400Above = 16384; fx.maxSeen = []; status.notices.length = 0;
+    await call();
+    eq('T36.1 第一次 400 → 用 16384 原样重发一次', fx.maxSeen.join(), '65500,16384');
+    check('T36.2 提示一次,带原上限和调低的去处', status.notices.length === 1 && status.notices[0].msg === '模型不接受 65500 的输出上限,本次起按 16384 发送。可在「设置 → 生成模型」里调低单次输出上限', status.notices[0]?.msg);
+    fx.maxSeen = [];
+    await call(); await call();
+    eq('T36.3 之后的请求直接按 16384 发,不再先撞一次', fx.maxSeen.join(), '16384,16384');
+    eq('T36.3b 提示不重复', status.notices.length, 1);
+    // 用户改了设置项:忘掉降级,按新值发
+    S({ maxOutputTokens: 32000 }); fx.reject400Above = null; fx.maxSeen = [];
+    await call();
+    eq('T36.4 改了设置项后按新值发', fx.maxSeen.join(), '32000');
+    S({ maxOutputTokens: 65500 }); fx.maxSeen = [];
+    await call();
+    eq('T36.4b 改回原值也不再沿用旧的降级记忆', fx.maxSeen.join(), '65500');
+    // 上限本来就 ≤ 16384:400 不重发
+    S({ maxOutputTokens: 16384 }); fx.reject400Above = 0; fx.maxSeen = [];
+    let err = null; try { await call(); } catch (e) { err = e; }
+    check('T36.5 上限 ≤ 16384 时 400 不重发,错误原样抛出', fx.maxSeen.join() === '16384' && err?.error?.message === 'Bad Request', fx.maxSeen.join());
+    // 重发仍失败:抛第二次的错误,不记住降级
+    S({ maxOutputTokens: 65500 }); fx.maxSeen = []; err = null; status.notices.length = 0;
+    try { await call(); } catch (e) { err = e; }
+    check('T36.6 重发仍 400:共 2 次请求,抛出错误,不提示、不记住', fx.maxSeen.join() === '65500,16384' && !!err && status.notices.length === 0 && llmMod.outputFallback.from === null, fx.maxSeen.join());
+    eq('T36.6b 抛出的 400 仍按原规则归为 block', recorder.classifyError(err), 'block');
+    // 不是 400 的错误不重发
+    fx.reject400Above = null; fx.batchFail = true; fx.maxSeen = []; err = null;
+    try { await llmMod.callLLM(ctxNow(), '你是剧情记录员', '【第1轮】\n甲:到了', llmMod.llmOptsFrom(ctxNow(), S({}))); } catch (e) { err = e; }
+    eq('T36.7 其他错误不重发', fx.maxSeen.join(), '65500');
+    fx.batchFail = false;
+    // 记录链路上也生效
+    await resetWorld({ reserve: 3 });
+    fx.reject400Above = 16384;
+    await speak(1); await speak(2); await speak(3);
+    check('T36.8 自动记录遇到 400:降级后照常写出札记', data().capsules.length === 1 && fx.maxSeen.join() === '65500,16384' && status.error === null, `caps=${data()?.capsules.length} ${fx.maxSeen.join()}`);
+});
+
+T('T37 折叠只在有理由时尝试', async () => {
+    await resetWorld({ reserve: 3 });
+    for (let k = 1; k <= 5; k++) await speak(k);
+    eq('T37.0 前置:3 则未折叠札记,没折叠过', [data().capsules.length, fx.calls.merge].join(), '3,0');
+    S({ foldThreshold: 1 });
+    check('T37.0b 前置:已超阈值', fold.needsFold(ctxNow()));
+    // 重新生成最后一楼(在保留区里):收到回复,但没有新札记
+    const last = chat.length - 1;
+    await eventSource.emit(eventTypes.GENERATION_AFTER_COMMANDS, 'regenerate', {}, false);
+    chat[last].mes = '换了一个回复,楼' + last + '。';
+    await eventSource.emit(eventTypes.MESSAGE_RECEIVED, last, 'regenerate');
+    await eventSource.emit(eventTypes.GENERATION_ENDED, chat.length);
+    await api.whenIdle();
+    eq('T37.1 重新生成(没有新札记):超阈值也不发折叠请求', fx.calls.merge, 0);
+    api.recorder.kick(ctxNow(), 0); await api.whenIdle();
+    api.handlers.onReceived(); await api.whenIdle();
+    eq('T37.2 单纯收到回复 / 再催一次:不发折叠请求', fx.calls.merge, 0);
+    const keepSettings = { ...S({}) };
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'same-chat'); await api.whenIdle();
+    Object.assign(S({}), keepSettings);
+    eq('T37.3 重新打开聊天:不发折叠请求', fx.calls.merge, 0);
+    // 新写了札记:折叠
+    await speak(6);
+    check('T37.4 新写了一则札记后才折叠', fx.calls.merge >= 1 && !!data().memory && data().capsules.some(c => c.folded), `merge=${fx.calls.merge}`);
+    eq('T37.5 折叠成功:没有折叠报错', status.foldError, null);
+});
+
+T('T38 折叠失败:不打断记录、连续 2 次暂停、报错单独存', async () => {
+    await resetWorld({ reserve: 3, foldThreshold: 1 });
+    fx.mergeFail = true;
+    await speak(1); await speak(2); await speak(3);
+    check('T38.1 第 1 则札记照常写出,折叠试了 1 次并失败', data().capsules.length === 1 && fx.calls.merge === 1, `caps=${data().capsules.length} merge=${fx.calls.merge}`);
+    check('T38.2 折叠失败记在 foldError,不占 status.error', status.foldError?.msg.includes('合并请求失败') && status.foldError.paused === false && status.error === null, JSON.stringify([status.foldError, status.error]));
+    eq('T38.3 第一次失败弹一次提示', toasts.filter(t => t.title.includes('折叠失败')).length, 1);
+    await speak(4);
+    check('T38.4 第 2 则札记:再试 1 次、再失败 → 暂停', data().capsules.length === 2 && fx.calls.merge === 2 && status.foldError?.paused === true, `merge=${fx.calls.merge} ${JSON.stringify(status.foldError)}`);
+    await speak(5);
+    check('T38.5 暂停后第 3 则札记照常写出,但不再发折叠请求', data().capsules.length === 3 && fx.calls.merge === 2, `caps=${data().capsules.length} merge=${fx.calls.merge}`);
+    check('T38.6 记录成功(setError(null))不清 foldError', status.error === null && !!status.foldError);
+    eq('T38.7 同一个错连续出现不重复弹', toasts.filter(t => t.title.includes('折叠失败')).length, 1);
+    // 改设置 → 恢复
+    api.handlers.onSettingsChanged(); await api.whenIdle();
+    check('T38.8 改设置后暂停标记解除,但没有新札记不会马上折叠', status.foldError?.paused === false && fx.calls.merge === 2, `merge=${fx.calls.merge}`);
+    await speak(6);
+    eq('T38.9 恢复后新札记又会触发折叠', fx.calls.merge, 3);
+    await speak(7);
+    check('T38.10 再连续失败 2 次又暂停', fx.calls.merge === 4 && status.foldError.paused === true);
+    await speak(8);
+    eq('T38.11 暂停中不发', fx.calls.merge, 4);
+    // 手动折叠:先清零再试,失败照常计数(1 次,不到暂停)
+    let threw = false; try { await recorder.foldNowExclusive(ctxNow()); } catch { threw = true; }
+    check('T38.12 手动折叠失败:抛错、计 1 次、不算暂停', threw && fx.calls.merge === 5 && status.foldError.paused === false, JSON.stringify(status.foldError));
+    await speak(9);
+    check('T38.13 手动折叠后自动折叠恢复尝试(这次失败是第 2 次 → 暂停)', fx.calls.merge === 6 && status.foldError.paused === true);
+    // 折叠请求被截断:不重试,报错带 truncated
+    fx.mergeFail = false; fx.mergeRaw = '{"prelude":"草稿:甲把怀表交给了乙。","people":"甲:同行","timeline":[{"t":"到站"},{"t":';
+    threw = false; try { await recorder.foldNowExclusive(ctxNow()); } catch { threw = true; }
+    check('T38.14 折叠输出被截断:只发 1 次,foldError 带 truncated', threw && fx.calls.merge === 7 && status.foldError.truncated === true && status.foldError.msg.includes('输出被截断'), `merge=${fx.calls.merge} ${JSON.stringify(status.foldError)}`);
+    check('T38.14b 报错文字变了:再弹一次', toasts.filter(t => t.title.includes('折叠失败')).length === 2, JSON.stringify(toasts));
+    // 记录失败与折叠失败互不清除
+    fx.mergeRaw = null; fx.batchFail = true;
+    await speak(10);
+    check('T38.15 记录失败写进 status.error,foldError 还在;记录失败也弹一次提示', !!status.error && !!status.foldError && toasts.filter(t => t.title.includes('记录失败')).length === 1, JSON.stringify([status.error, toasts]));
+    await speak(11);
+    eq('T38.15b 同一个记录失败连续出现不重复弹', toasts.filter(t => t.title.includes('记录失败')).length, 1);
+    const r = await recorder.foldNowExclusive(ctxNow());
+    check('T38.16 手动折叠成功:foldError 清空,status.error 不受影响', r.folded > 0 && status.foldError === null && !!status.error, JSON.stringify([r, status.foldError, status.error]));
+    fx.batchFail = false;
+    // 悬浮球角标跟着 bus 变
+    const fab = document.getElementById('mnemosyne-fab');
+    check('T38.17 有报错时悬浮球带角标', !!fab && fab.classList.contains('mn-alert'));
+    await speak(12);
+    check('T38.18 报错都清掉后角标消失', status.error === null && status.foldError === null && !fab.classList.contains('mn-alert'), JSON.stringify([status.error, status.foldError]));
+    // 换聊天:计数和报错都清
+    fx.mergeFail = true;
+    await resetWorld({ reserve: 3, foldThreshold: 1 });
+    fx.mergeFail = true;
+    for (let k = 1; k <= 4; k++) await speak(k);
+    check('T38.19 前置:又暂停了', status.foldError?.paused === true && fx.calls.merge === 2);
+    await resetWorld({ reserve: 3, foldThreshold: 1 });
+    check('T38.20 换聊天后 foldError 清空', status.foldError === null);
+    fx.mergeFail = true;
+    await speak(1); await speak(2); await speak(3);
+    eq('T38.21 换聊天后自动折叠恢复尝试', fx.calls.merge, 1);
+});
+
+T('T39 折叠失败不打断补建;回退后重新折叠', async () => {
+    await resetWorld({ reserve: 3, batchMaxRounds: 6, foldThreshold: 120 }); S({ autoRecord: false });
+    await loadHistory(30);
+    fx.mergeFail = true;
+    const r = await backfillAll();
+    check('T39.1 补建途中折叠失败:后面的轮照常记录完', r.outcome === 'finished' && data().capsules.length === 28 && data().capsules.every(c => !c.folded), `${r.outcome} caps=${data().capsules.length}`);
+    check('T39.2 折叠只试了 2 次就暂停,之后的批不再发折叠请求', fx.calls.merge === 2 && status.foldError?.paused === true && fx.calls.batch === 5, `merge=${fx.calls.merge} batch=${fx.calls.batch}`);
+    eq('T39.3 补建本身不算失败', [status.error, data().backfill.failedAt].join(), [null, null].join());
+    // 提取模式的补建同样不被打断
+    await resetWorld({ reserve: 3, foldThreshold: 200, batchMaxRounds: 4 }); S({ autoRecord: false });
+    await loadTagged(40);
+    recorder.setSource(ctxNow(), { mode: 'extract' });
+    fx.mergeFail = true;
+    const r2 = await backfillAll();
+    check('T39.4 提取模式补建:折叠失败后仍提取完 38 轮', r2.outcome === 'finished' && data().capsules.length === 38 && fx.calls.merge === 2, `${r2.outcome} caps=${data().capsules.length} merge=${fx.calls.merge}`);
+    // 校验时长期记忆回退:没有新札记也会重新折叠一次(只一次)
+    await resetWorld({ reserve: 3, memoryVersions: 5 });
+    await loadHistory(12); await backfillAll();
+    S({ autoRecord: false });
+    await recorder.foldNowExclusive(ctxNow());
+    const folded = data().capsules.filter(c => c.folded);
+    const victim = folded[folded.length - 1];
+    const delIdx = idxOfCap(victim).ti;
+    chat.splice(delIdx, 1);
+    await eventSource.emit(eventTypes.MESSAGE_DELETED, chat.length);
+    check('T39.5 前置:删掉已折叠札记的楼 → 长期记忆回退', status.notices.some(n => n.msg.includes('长期记忆已回退')), JSON.stringify(status.notices.map(n => n.msg)));
+    const m0 = fx.calls.merge;
+    S({ autoRecord: true, foldThreshold: 1 });
+    fx.mergeFail = true;
+    api.recorder.kick(ctxNow(), 0); await api.whenIdle();
+    const m1 = fx.calls.merge;
+    api.recorder.kick(ctxNow(), 0); await api.whenIdle();
+    api.recorder.kick(ctxNow(), 0); await api.whenIdle();
+    check('T39.6 回退后重新折叠只试这一趟,之后空催不再试', m1 > m0 && fx.calls.merge === m1, `merge ${m0}→${m1}→${fx.calls.merge}`);
+});
+
+T('T40 记录语言跟预设走', async () => {
+    await setupCaps(8);
+    S({ autoRecord: false });
+    const s = S({});
+    check('T40.0 presetLang 默认是空对象;不是对象时读取会重置', (() => {
+        const ok0 = s.presetLang && typeof s.presetLang === 'object' && Object.keys(s.presetLang).length === 0;
+        s.presetLang = 'oops'; const a = S({}).presetLang; s.presetLang = ['x']; const b = S({}).presetLang;
+        return ok0 && a && typeof a === 'object' && !Array.isArray(a) && b && !Array.isArray(b) && Object.keys(b).length === 0;
+    })());
+    eq('T40.1 取不到预设名:用上次选的', settingsMod.effectiveRecordLang(ctxNow(), S({})), 'zh');
+    // 在面板里给「预设甲」选日语
+    const pick = async (lang) => {
+        api.panel.open('settings');
+        const sr = document.getElementById('mnemosyne-host').shadowRoot;
+        const sel = sr.querySelector('select[data-set="recordLang"]');
+        sel.value = lang;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 30));
+        const label = sr.querySelector('select[data-set="recordLang"]').closest('label');
+        return { label: label.querySelector('.mn-field-label').textContent, html: label.querySelector('.mn-field-label').innerHTML, value: sr.querySelector('select[data-set="recordLang"]').value, hint: label.querySelector('.mn-hint').textContent };
+    };
+    const labelNow = () => { api.panel.renderNow(); const sr = document.getElementById('mnemosyne-host').shadowRoot; const sel = sr.querySelector('select[data-set="recordLang"]'); return { label: sel.closest('label').querySelector('.mn-field-label').textContent, value: sel.value }; };
+    world.presetName = '预设甲';
+    api.panel.open('settings');
+    eq('T40.2 没单独记过的预设:标题写「沿用上次的选择」', labelNow().label, '记录语言(当前预设:预设甲 · 沿用上次的选择)');
+    let v = await pick('ja');
+    check('T40.3 选择时两处都写:presetLang[预设名] 和 recordLang', S({}).presetLang['预设甲'] === 'ja' && S({}).recordLang === 'ja', JSON.stringify([S({}).presetLang, S({}).recordLang]));
+    check('T40.4 选完后标题只带预设名,说明带「按预设各记一份」', v.label === '记录语言(当前预设:预设甲)' && v.value === 'ja' && v.hint.includes('按预设各记一份,切换预设后自动跟着换。'), JSON.stringify(v));
+    // 换到没记过的「预设乙」:沿用上次选的(日语)
+    world.presetName = '预设乙';
+    eq('T40.5 没记过的预设用上次选的语言', settingsMod.effectiveRecordLang(ctxNow(), S({})), 'ja');
+    check('T40.5b 面板显示生效值并注明沿用', labelNow().label === '记录语言(当前预设:预设乙 · 沿用上次的选择)' && labelNow().value === 'ja', JSON.stringify(labelNow()));
+    v = await pick('en');
+    check('T40.6 预设乙选英语:各记各的', S({}).presetLang['预设乙'] === 'en' && S({}).presetLang['预设甲'] === 'ja' && S({}).recordLang === 'en');
+    // 切换预设名:llmOptsFrom 和注入标签跟着变
+    world.presetName = '预设甲';
+    eq('T40.7 切回预设甲:llmOptsFrom 的语言是日语', llmMod.llmOptsFrom(ctxNow(), S({})).lang, 'ja');
+    let inj = inject.refreshInject(ctxNow());
+    check('T40.8 切回预设甲:注入标签是日语', inj.includes('## 最近の記録') && !inj.includes('## 近期记录') && !inj.includes('## Recent Records'), inj.slice(0, 200));
+    world.presetName = '预设乙';
+    eq('T40.9 切到预设乙:llmOptsFrom 的语言是英语', llmMod.llmOptsFrom(ctxNow(), S({})).lang, 'en');
+    inj = inject.refreshInject(ctxNow());
+    check('T40.10 切到预设乙:注入标签是英语', inj.includes('## Recent Records') && !inj.includes('最近の記録'), inj.slice(0, 200));
+    check('T40.10b 面板下拉显示的是生效值', (() => { world.presetName = '预设甲'; const a = labelNow().value; world.presetName = '预设乙'; const b = labelNow().value; return a === 'ja' && b === 'en'; })());
+    // 切完预设直接生成:生成开始时刷新注入
+    world.presetName = '预设甲';
+    const calls0 = ext.calls;
+    await eventSource.emit(eventTypes.GENERATION_AFTER_COMMANDS, 'regenerate', {}, false);
+    check('T40.11 生成开始时刷新注入,标签已是新预设的语言', ext.calls === calls0 + 1 && ext.last.value.includes('## 最近の記録'), ext.last.value.slice(0, 120));
+    await eventSource.emit(eventTypes.GENERATION_AFTER_COMMANDS, 'regenerate', {}, true);
+    eq('T40.11b dry run 不刷新', ext.calls, calls0 + 1);
+    await eventSource.emit(eventTypes.GENERATION_ENDED, chat.length); await api.whenIdle();
+    // 记录请求的系统提示词跟着预设的语言
+    fx.lastSystem = '';
+    S({ autoRecord: true });
+    await speak(20);
+    check('T40.12 预设甲下新写的札记:系统提示词带日语说明', fx.lastSystem.includes('日语(日本語)'), fx.lastSystem.slice(-120));
+    world.presetName = '预设乙'; fx.lastSystem = '';
+    await speak(21);
+    check('T40.12b 换到预设乙后:带英语说明', fx.lastSystem.includes('英语(English)') && !fx.lastSystem.includes('日语(日本語)'), fx.lastSystem.slice(-120));
+    S({ autoRecord: false });
+    // 记的值不合法:退回上次选的;预设名转义
+    S({}).presetLang['预设丙'] = 'xx'; world.presetName = '预设丙';
+    eq('T40.13 预设下记的值不是三种之一:用上次选的', settingsMod.effectiveRecordLang(ctxNow(), S({})), 'en');
+    world.presetName = '<b>丁</b>';
+    api.panel.renderNow();
+    const lab = document.getElementById('mnemosyne-host').shadowRoot.querySelector('select[data-set="recordLang"]').closest('label').querySelector('.mn-field-label');
+    check('T40.14 预设名转义', lab.innerHTML.includes('&lt;b&gt;丁&lt;/b&gt;') && !lab.querySelector('b'), lab.innerHTML);
+    world.presetName = '';
+    eq('T40.15 取不到预设名:标题只写「记录语言」', labelNow().label, '记录语言');
+    api.panel.close();
+});
+
+T('T41 「在場:」的识别、札记 token 估算、设置页', async () => {
+    eq('T41.1 presentLine 认「在場:」', peopleMod.presentLine('地点:车站\n在場:甲、乙\n焦点:怀表'), '甲、乙');
+    eq('T41.1b 「在场:」照旧', peopleMod.presentLine('地点:车站\n在场人物:甲、乙'), '甲、乙');
+    const promptsMod = await import('../core/prompts.js');
+    eq('T41.2 注入本地化:「在場:」换成日语标签', promptsMod.localizeInjection('## 当前状态\n在場:甲、乙', 'ja'), '## 現在の状況\nその場にいる人物:甲、乙');
+    eq('T41.2b 英语', promptsMod.localizeInjection('在場: 甲、乙', 'en'), 'Present: 甲、乙');
+    // 编辑札记后的 token 用 estimateTokens(标题也算)
+    await setupCaps(8); S({ autoRecord: false });
+    const cap = data().capsules[data().capsules.length - 1];
+    api.panel.open('capsules');
+    const sr = document.getElementById('mnemosyne-host').shadowRoot;
+    sr.querySelector(`[data-action="toggle-cap"][data-id="${cap.id}"]`).click();
+    sr.querySelector(`[data-action="edit-cap"][data-id="${cap.id}"]`).click();
+    sr.querySelector('[data-edit="title"]').value = '车站';
+    sr.querySelector('[data-edit="text"]').value = '甲在车站把怀表交给了乙。';
+    sr.querySelector(`[data-action="save-cap"][data-id="${cap.id}"]`).click();
+    await new Promise(r => setTimeout(r, 30));
+    eq('T41.3 手动编辑札记后 tokens = estimateTokens(标题:正文)', cap.tokens, memMod.estimateTokens('车站:甲在车站把怀表交给了乙。'));
+    // 设置页:单次输出上限在「生成模型」组里,紧挨连接
+    api.panel.open('settings');
+    const inp = sr.querySelector('input[data-set="maxOutputTokens"]');
+    const group = inp?.closest('section.mn-group');
+    check('T41.4 单次输出上限在「生成模型」组,名字和说明到位', !!inp && group.querySelector('h3')?.textContent === '生成模型' && !!group.querySelector('select[data-set="profileId"]')
+        && inp.closest('label').querySelector('.mn-field-label').textContent === '单次输出上限(max_tokens)' && inp.closest('label').querySelector('.mn-hint').textContent.startsWith('每次请求允许模型输出的最大 token 数,模型的思考也算在内。') && inp.value === '65500', inp?.closest('label')?.textContent);
+    inp.value = '32000'; inp.dispatchEvent(new Event('change', { bubbles: true }));
+    eq('T41.5 改值写进设置', S({}).maxOutputTokens, 32000);
+    inp.value = '12'; inp.dispatchEvent(new Event('change', { bubbles: true }));
+    eq('T41.5b 太小的值收到 1024', S({}).maxOutputTokens, 1024);
+    api.panel.close();
+});
+
+T('T42 润色稿、合并稿断在半句', async () => {
+    await resetWorld({ reserve: 3 });
+    fx.draft = '草稿:甲把怀表交给了乙,两人在车站告别,故事暂时停在这里,后面还有很长的路要走。';
+    fx.polishFn = (d0) => '润色版:' + d0.slice(0, -6); // 够长、没丢关键词,但断在半句
+    await loadHistory(6); await backfillAll();
+    const r = await recorder.foldNowExclusive(ctxNow());
+    const prelude = memMod.sectionsFromText(data().memory.text).prelude;
+    check('T42.1 润色稿断在半句:用草稿,原因是「像是被截断了」', r.polished === false && prelude === fx.draft && status.lastFold.reason === '润色稿像是被截断了', JSON.stringify([r, status.lastFold]));
+    eq('T42.2 checkPolish 直接判断', fold.checkPolish('甲把怀表交给了乙。', '甲把怀表交给了乙,然后', []), '润色稿像是被截断了');
+    eq('T42.2b 正常收尾的通过', fold.checkPolish('甲把怀表交给了乙。', '甲把怀表郑重地交给了乙。', []), null);
+    // 合并早期篇章的结果断在半句:这次不合并,篇章原样
+    await resetWorld({ reserve: 3, memoryVersions: 5, preludeBudget: 2000 });
+    await loadHistory(12); await backfillAll(); S({ autoRecord: false });
+    fx.draft = longDraft(700, '怀表'); fx.polishFn = null;
+    fx.chapterFn = (a, b) => `${a}\n${b}`.slice(0, -1); // 去掉结尾的句号
+    await recorder.foldNowExclusive(ctxNow()); await recorder.foldNowExclusive(ctxNow());
+    status.notices.length = 0;
+    const r3 = await recorder.foldNowExclusive(ctxNow());
+    check('T42.3 合并稿断在半句:当作合并失败,三篇原样保留并提示', r3.folded > 0 && r3.merged === false && fx.calls.chapter === 1 && data().memory.chapters.length === 3 && data().memory.chapters.every(c => c.gen === 1)
+        && status.notices.some(n => n.msg === '前情较长,本次没有合并成功,下次折叠再试'), JSON.stringify({ r3, ch: data().memory.chapters.length, chapter: fx.calls.chapter }));
+    fx.draft = null; fx.chapterFn = null;
+});
+
+T('T43 首页:失败条上移、文案、立即折叠按钮', async () => {
+    await setupCaps(10); S({ autoRecord: false });
+    const sr = () => document.getElementById('mnemosyne-host').shadowRoot;
+    api.panel.open('home');
+    check('T43.0 没有报错时首页没有失败组', !sr().querySelector('.mn-notes-fail'));
+    busMod.setError(new Error('独立 API HTTP 429'));
+    busMod.setFoldError(new Error('mock: 合并请求失败'), false);
+    api.panel.renderNow();
+    const main = sr().querySelector('.mn-main');
+    const failBox = main.querySelector('.mn-notes-fail');
+    check('T43.1 失败组紧跟在统计卡后面(在大按钮之前)', !!failBox && failBox.previousElementSibling?.classList.contains('mn-stats')
+        && (failBox.compareDocumentPosition(main.querySelector('.mn-big-wrap')) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+    const rows = [...failBox.querySelectorAll('.mn-note')];
+    check('T43.2 记录失败:标题「最近一次记录失败」,小字沿用原来那句', rows[0].querySelector('b').textContent === '最近一次记录失败' && rows[0].querySelector('small').textContent.includes('修好连接后点「补建历史」或等下一条消息再试'), rows[0].textContent);
+    check('T43.3 折叠失败:标题、正文、重试小字、立即折叠按钮', rows[1].querySelector('b').textContent === '长期记忆折叠失败' && rows[1].querySelector('p').textContent === 'mock: 合并请求失败'
+        && rows[1].querySelector('small').textContent.endsWith('可以点「立即折叠」重试;反复出现的话换一个生成模型') && !!rows[1].querySelector('button[data-action="fold-now"]:not([disabled])'), rows[1].textContent);
+    // 截断的小字
+    const trunc = Object.assign(new Error('输出被截断:模型的思考和正文加起来超过了单次输出上限。请到「设置 → 生成模型」调高单次输出上限'), { truncated: true });
+    busMod.setError(trunc); busMod.setFoldError(trunc, true);
+    api.panel.renderNow();
+    const rows2 = [...sr().querySelectorAll('.mn-notes-fail .mn-note')];
+    check('T43.4 记录失败(截断):小字指向单次输出上限 + 补建历史', rows2[0].querySelector('small').textContent.endsWith('调高「设置 → 生成模型」里的单次输出上限,再点「补建历史」'), rows2[0].querySelector('small').textContent);
+    check('T43.5 折叠失败(截断 + 已暂停):小字指向上限 + 立即折叠,并注明已暂停', rows2[1].querySelector('small').textContent.endsWith('调高「设置 → 生成模型」里的单次输出上限,再点「立即折叠」 · 已连续失败 2 次,自动折叠暂停,点「立即折叠」或改设置后恢复'), rows2[1].querySelector('small').textContent);
+    check('T43.6 其余提示不在失败组里(通知仍在大按钮下面)', (() => {
+        busMod.pushNotice('一条普通通知'); api.panel.renderNow();
+        const m = sr().querySelector('.mn-main'); const other = [...m.querySelectorAll('.mn-notes:not(.mn-notes-fail)')].pop();
+        return !!other && other.textContent.includes('一条普通通知') && !m.querySelector('.mn-notes-fail').textContent.includes('一条普通通知')
+            && (m.querySelector('.mn-big-wrap').compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    })());
+    // 首页失败条里的「立即折叠」能用:成功后折叠失败条消失,记录失败条还在
+    sr().querySelector('.mn-notes-fail button[data-action="fold-now"]').click();
+    await new Promise(r => setTimeout(r, 150)); await api.whenIdle();
+    api.panel.renderNow();
+    const rows3 = [...sr().querySelectorAll('.mn-notes-fail .mn-note')];
+    check('T43.7 点首页的「立即折叠」成功:折叠失败条消失,记录失败条还在', fx.calls.merge === 1 && status.foldError === null && rows3.length === 1 && rows3[0].querySelector('b').textContent === '最近一次记录失败', `merge=${fx.calls.merge} rows=${rows3.length}`);
+    busMod.setError(null);
+    api.panel.close();
+});
+
 async function runAll() {
     results = [];
     logEl.textContent = '';
@@ -2408,7 +2818,7 @@ document.querySelectorAll('[data-prog]').forEach(b => b.onclick = async () => {
 $('fxBatchFail').onchange = (e) => { fx.batchFail = e.target.checked; };
 $('fxPolishFail').onchange = (e) => { fx.polishFail = e.target.checked; };
 
-window.__h = { runAll, runBenchmark, seedDemo, api, S, data, status, chat, fx, stateMod, resetWorld, getResults: () => results };
+window.__h = { runAll, runBenchmark, seedDemo, api, S, data, status, chat, fx, world, stateMod, resetWorld, getResults: () => results };
 log('测试台就绪。');
 </script>
 </body>
