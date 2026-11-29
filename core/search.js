@@ -1,18 +1,18 @@
 // 当前聊天的原文搜索:纯字面、不分大小写、多个词都要出现在同一楼。
-// 搜的是每一楼存下来的全部原文:用户自己输入的楼、状态栏、被预设正则从提示词里收走的部分都算在内。
-// 和写札记时的净化不是一回事:那边管「模型该看到什么」,这边管「用户想找回什么」,用户记得的词常常只在自己打的那一楼里。
-// 只去掉 HTML 标签的壳:标签属性搜不到,摘录里也不会出现半截标签。结果按楼缓存在内存里,不往聊天数据里存任何东西。
+// 匹配和摘录都在净化后的文字上做(和写札记时同一套 cleanMessageText),所以思维链、被剔除的标签、标签属性搜不到,
+// 摘录里也不会出现半截标签。净化结果按楼缓存在内存里,不往聊天数据里存任何东西。
 
+import { cleanMessageText, ensureRegexEngine } from './purify.js';
 import { keysOf } from './memory.js';
 import { resolveCapsule } from './state.js';
 
-export const searchStats = { cleaned: 0 }; // 实际处理了几楼的文字(测试台核对缓存用)
+export const searchStats = { cleaned: 0 }; // 实际跑了几次净化(测试台核对缓存用)
 
 const SNIPPET_CTX = 30; // 摘录:命中词前后各约这么多字
 const CORE_CTX = 6;     // 跳转后在页面上找的「核心部分」:命中词前后各这么多字,不跨行
-const SLICE_MS = 24;    // 每干这么久让出一次,界面不卡死
+const SLICE_MS = 24;    // 首次整本净化时,每干这么久让出一次,界面不卡死
 
-// 消息对象 → { mes, text }。正文变了就重新处理;切换聊天时整个换掉。
+// 消息对象 → { mes, ex, text }。正文或「额外剔除的标签」变了就重新净化;切换聊天时整个换掉。
 let cache = new WeakMap();
 export function clearSearchCache() { cache = new WeakMap(); }
 
@@ -35,14 +35,15 @@ function lowerSameLength(text) {
     return out;
 }
 
-/** 一楼的可搜文字(带缓存):原文去掉 HTML 标签的壳,别的都留着。 */
-export function plainText(msg) {
+/** 一楼的净化后正文(带缓存)。depth 同酒馆语义:距末尾的层数。 */
+export function cleanedText(ctx, msg, depth, excludeTags) {
     const mes = String(msg?.mes || '');
+    const ex = String(excludeTags || '');
     const hit = msg && typeof msg === 'object' ? cache.get(msg) : null;
-    if (hit && hit.mes === mes) return hit.text;
+    if (hit && hit.mes === mes && hit.ex === ex) return hit.text;
     searchStats.cleaned++;
-    const text = mes.replace(/<[^>]+>/g, '');
-    if (msg && typeof msg === 'object') cache.set(msg, { mes, text });
+    const text = cleanMessageText(ctx, msg, depth, ex);
+    if (msg && typeof msg === 'object') cache.set(msg, { mes, ex, text });
     return text;
 }
 
@@ -101,18 +102,20 @@ export function buildSnippets(text, hits) {
  * query 可以是字符串或 parseQuery 的结果。isStale() 返回 true 时中途放弃,返回 null。
  * 返回 { terms, total: 命中楼数, results: [{ index, name, isUser, hidden, count, snippets }](按楼层顺序) }。
  */
-export async function searchChat(ctx, query, isStale) {
+export async function searchChat(ctx, query, excludeTags, isStale) {
     const terms = Array.isArray(query) ? query : parseQuery(query);
     if (!terms.length) return { terms, total: 0, results: [] };
+    await ensureRegexEngine();
     const chat = ctx.chat || [];
     const results = [];
     let t0 = performance.now();
     for (let i = 0; i < chat.length; i++) {
         const msg = chat[i];
-        // 先在原文上粗筛:去标签只会删东西,原文里凑不齐这几个词的楼不可能命中
+        // 先在没净化的原文上粗筛:净化只会删东西,原文里凑不齐这几个词的楼不可能命中,不必花时间净化
+        // (几百楼逐楼跑预设正则要好几秒;被标签从中间切开的词会因此漏掉,极少见,不为它整本净化)。
         const rawLow = lowerSameLength(String(msg?.mes || ''));
         if (!terms.every(w => rawLow.includes(w))) continue;
-        const text = plainText(msg);
+        const text = cleanedText(ctx, msg, chat.length - 1 - i, excludeTags);
         const hits = findHits(text, terms);
         if (hits.length) {
             results.push({ index: i, name: String(msg?.name ?? ''), isUser: !!msg?.is_user, hidden: !!msg?.is_system, count: hits.length, snippets: buildSnippets(text, hits) });

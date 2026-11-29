@@ -627,7 +627,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 <button class="mn-sr-go" type="submit" aria-label="搜索" title="搜索">${I.ICON_SEARCH}</button></form>
             <button class="mn-mini mn-sr-x" data-action="search-close" aria-label="关闭搜索" title="关闭搜索">${I.ICON_CLOSE}</button></div>`;
         if (sv.busy) return html + '<p class="mn-sr-state">正在搜索…</p>';
-        if (!sv.results) return html + '<p class="mn-sr-state">搜的是每一楼的全部原文,你自己输入的楼和状态栏也算在内。</p>';
+        if (!sv.results) return html + '<p class="mn-sr-state">搜的是每一楼的正文,思维链和状态栏不算在内。</p>';
         if (!sv.results.length) {
             if (!sv.noteHits.length) return html + '<p class="mn-sr-state">没有找到</p>';
             const btns = sv.noteHits.slice(0, NOTE_HITS_SHOWN).map(n => floorBtn(n.fi, rangeLabel(n.fi, n.ti))).join('');
@@ -649,9 +649,9 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         const seq = ++sv.seq;
         Object.assign(sv, { busy: true, results: null, total: 0, noteHits: [], all: false, cards: new Set(), last: null });
         render();
-        await new Promise(r => setTimeout(r, 16)); // 先让「正在搜索…」画出来:楼很多时要一会儿
+        await new Promise(r => setTimeout(r, 16)); // 先让「正在搜索…」画出来:几百楼首次净化要一会儿
         let res = null;
-        try { res = await searchChat(c, terms, () => seq !== sv.seq || ui.search !== sv); }
+        try { res = await searchChat(c, terms, getSettings(c).excludeTags, () => seq !== sv.seq || ui.search !== sv); }
         catch (err) { console.warn('[Mnemosyne] 搜索失败', err); if (seq === sv.seq && ui.search === sv) { sv.busy = false; toast('搜索失败:' + (err?.message || err)); } return; }
         if (!res || seq !== sv.seq || ui.search !== sv) return; // 期间又搜了一次,或者切了聊天
         sv.busy = false; sv.results = res.results; sv.total = res.total;
