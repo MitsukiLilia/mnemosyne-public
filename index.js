@@ -13,10 +13,11 @@ import * as inject from './core/inject.js';
 import { status, emitChange, pushNotice, subscribe } from './core/bus.js';
 import { alertsOf } from './core/memory.js';
 import { createPanel } from './ui/panel.js';
+import { resetJump } from './core/jump.js';
 import { ICON_MENU } from './ui/icons.js';
 
 // 自报家门:排查「更新了却在跑旧码」时,控制台比对版本号即知真伪。
-export const MNEMO_VERSION = '0.6.0';
+export const MNEMO_VERSION = '0.7.0';
 globalThis.__MNEMO_VERSION = MNEMO_VERSION;
 console.info(`[Mnemosyne] v${MNEMO_VERSION} 已加载`);
 
@@ -99,6 +100,9 @@ function onDeleted() {
 function onChatChanged() {
     const ctx = getCtx();
     resetRecorderRuntime();
+    // 搜索和跳转的状态都只属于刚才那个聊天:清掉搜索词、结果、净化缓存,退出搜索视图,撤掉「回到最新」和加载提示
+    resetJump();
+    panel?.resetChat();
     if (!ctx.chatMetadata) { inject.refreshInject(ctx); emitChange(); return; }
     beginEvent(ctx);
     syncRefs(ctx);

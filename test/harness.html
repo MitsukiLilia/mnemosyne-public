@@ -108,7 +108,7 @@ const fx = { batchFail: false, mergeFail: false, polishFail: false, garbage: fal
     maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null,
     capsExtra: null, conflictsFn: null, systems: [], prompts: [] }; // v0.6.0:capsExtra(grp) 给每则札记补字段(date/looks/calls……),conflictsFn(rounds) 给顶层 conflicts
 // v0.5.8:当前预设名(记录语言跟预设走)、toastr.warning 记录
-const world = { presetName: '' };
+const world = { presetName: '', slash: undefined, parser: undefined, power: undefined }; // v0.7.0:slash = 假的斜杠指令接口,parser = 假的指令表,power = powerUserSettings
 const toasts = [];
 window.toastr = { info() {}, warning(msg, title) { toasts.push({ msg, title }); } };
 
@@ -201,6 +201,7 @@ function makeCtx() {
         ConnectionManagerRequestService: undefined,
         getPresetManager: () => ({ getSelectedPresetName: () => world.presetName }),
         macros: { register(name, opts) { macroReg[name] = opts; } },
+        executeSlashCommandsWithOptions: world.slash, SlashCommandParser: world.parser, powerUserSettings: world.power,
     };
 }
 window.SillyTavern = { getContext: makeCtx };
@@ -260,7 +261,7 @@ async function resetWorld(opts = {}) {
         chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '',
         maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null, capsExtra: null, conflictsFn: null, systems: [], prompts: [] });
     fx.calls = { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0 }; fx.seen = new Map(); fx.llmMs = 0;
-    world.presetName = ''; toasts.length = 0; llmMod.outputFallback.from = null;
+    world.presetName = ''; world.slash = undefined; world.parser = undefined; world.power = undefined; toasts.length = 0; llmMod.outputFallback.from = null;
     S({ foldThreshold: 1e9, autoRecord: true, ...opts }); // 插件默认关自动记录(装上不擅自花 token);断言按「已开启」写,这里显式打开
     floorSeq = 0;
     await eventSource.emit(eventTypes.CHAT_CHANGED, 'chat-' + Math.random());
@@ -2993,15 +2994,15 @@ T('T54 首页提醒与三个按钮;事实块的编辑、钉住(不直接保存)'
     const capEnd = (i) => idxOfCap(data().capsules[i]).ti + 1;
     check('T54.2 attr:标题带楼号、记下的/这一楼、三个按钮、小字', attrRow.querySelector('b').textContent === `第 ${capEnd(1)} 楼:老陈的写法和记下的不一样`
         && attrRow.textContent.includes('记下的:左眼失明') && attrRow.textContent.includes('这一楼:右眼蒙着眼罩')
-        && [...attrRow.querySelectorAll('button')].map(b => b.textContent).join() === '钉住记下的,钉住这一楼的,不用管'
+        && [...attrRow.querySelectorAll('button:not(.mn-floor)')].map(b => b.textContent).join() === '钉住记下的,钉住这一楼的,不用管'
         && attrRow.querySelector('small').textContent === '正文写错了的话,可以回到这一楼改掉。钉住之后,模型以后都按钉住的说法写。', attrRow.textContent);
     check('T54.3 date:标题、沿用的/这一楼写的、两个按钮、小字', dateRow.querySelector('b').textContent === `第 ${capEnd(2)} 楼写的日期比之前早`
         && dateRow.textContent.includes('记录沿用的:8月27日') && dateRow.textContent.includes('这一楼写的:7月31日')
-        && [...dateRow.querySelectorAll('button')].map(b => b.textContent).join() === '改用这一楼的日期,不用管'
+        && [...dateRow.querySelectorAll('button:not(.mn-floor)')].map(b => b.textContent).join() === '改用这一楼的日期,不用管'
         && dateRow.querySelector('small').textContent === '之后新写的札记会从这个日期接着算;已经写好的可以在札记页里手动改日期。');
     // fact:没有「钉住记下的」,第二个按钮改名
     seedAlerts(['fact']); api.panel.renderNow();
-    check('T54.4 fact:按钮是「改用这一楼的」「不用管」', [...sroot().querySelectorAll('.mn-notes-alert button')].map(b => b.textContent).join() === '改用这一楼的,不用管');
+    check('T54.4 fact:按钮是「改用这一楼的」「不用管」', [...sroot().querySelectorAll('.mn-notes-alert button:not(.mn-floor)')].map(b => b.textContent).join() === '改用这一楼的,不用管');
     // 楼被删了:不显示楼号
     data().alerts[0].floorId = 'gone'; api.panel.renderNow();
     eq('T54.5 楼被删了:标题不带楼号', sroot().querySelector('.mn-notes-alert b').textContent, '老陈的写法和记下的不一样');
@@ -3237,6 +3238,431 @@ T('T58 札记页:展开显示故事内日期、编辑表单里改日期', async 
     sroot().querySelector(`[data-action="save-cap"][data-id="${cap.id}"]`).click(); await sleep(20);
     check('T58.4 清空再保存:date 字段删掉,面板不显示', !('date' in cap) && !ext.last.value.includes('〔') && !sroot().querySelector('.mn-cap-date'));
     api.panel.close();
+});
+
+// ── v0.7.0:跳转楼层、回到最新、聊天搜索 ──
+const searchMod = await import('../core/search.js');
+const jumpMod = await import('../core/jump.js');
+// 假的斜杠指令接口:记录调用;hold 是一个 Promise 时卡住不返回(模拟补加载),fail 时抛错
+function fakeSlash() {
+    const fn = async (text, o) => { fn.calls.push({ text, o }); if (fn.hold) await fn.hold; if (fn.fail) throw new Error('mock: 指令失败'); return {}; };
+    fn.calls = []; fn.hold = null; fn.fail = false;
+    return fn;
+}
+// 假的聊天区:#chat 里 n 个 .mes(每楼 100 高,聊天区 300 高),from 之前的楼不渲染(模拟还没加载)
+function removeChatDom() { document.getElementById('chat')?.remove(); }
+function buildChatDom(n, { from = 0, htmlOf = null } = {}) {
+    removeChatDom();
+    const box = document.createElement('div');
+    box.id = 'chat';
+    box.style.cssText = 'position:fixed;left:-2000px;top:0;width:300px;height:300px;overflow-y:auto;';
+    for (let i = from; i < n; i++) {
+        const m = document.createElement('div');
+        m.className = 'mes'; m.setAttribute('mesid', String(i)); m.style.cssText = 'min-height:100px;box-sizing:border-box;';
+        m.innerHTML = `<div class="mes_text">${htmlOf ? htmlOf(i) : `第${i + 1}楼的正文`}</div>`;
+        box.appendChild(m);
+    }
+    document.body.appendChild(box);
+    box.scrollTop = box.scrollHeight;
+    return box;
+}
+const latestBtn = () => document.getElementById('mnemosyne-latest');
+const jumpTip = () => document.getElementById('mnemosyne-jump-tip');
+const fireScroll = async (box) => { box.dispatchEvent(new Event('scroll')); await sleep(10); };
+const submitSearch = async (q, wait = 120) => {
+    const inp = sroot().querySelector('input[data-search="q"]');
+    inp.value = q; inp.dispatchEvent(new Event('input', { bubbles: true }));
+    sroot().querySelector('form[data-form="search"]').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    if (wait) await sleep(wait);
+};
+
+T('T60 聊天搜索:多词、大小写、净化、隐藏楼、摘录、缓存', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false, excludeTags: 'status' });
+    world.power = { reasoning: { auto_parse: true, prefix: '<think>', suffix: '</think>' } };
+    const far = '。'.repeat(120);
+    pushFloor(true, 1, '老陈在车站等人,手里拿着一把伞。');                                              // 0
+    pushFloor(false, 1, '<think>暗号玩偶,这里是思考</think>甲走进车站,看见了 Umbrella 和怀表。');      // 1
+    pushFloor(true, 2, '只有怀表,没有别的。<status>体力密钥九十</status>');                              // 2
+    pushFloor(false, 2, '<span class="highlightword" title="属性词">可见词</span>在这里。');              // 3
+    pushFloor(true, 3, `怀表响了一声,她又看了一眼怀表。${far}过了很久,乙才想起那只怀表的来历,于是把它收进了抽屉里再也没有拿出来。${far}结尾`); // 4
+    pushFloor(false, 3, '被隐藏的一楼也提到了车站。');                                                    // 5
+    chat[5].is_system = true;
+    const go = (q) => searchMod.searchChat(ctxNow(), q, S({}).excludeTags);
+    const floors = (r) => r.results.map(x => x.index).join();
+    eq('T60.1 拆词:半角、全角空格都拆,转小写、去重', searchMod.parseQuery(' 车站　伞  UMBRELLA 伞 ').join('|'), '车站|伞|umbrella');
+    let r = await go('车站 伞');
+    check('T60.2 多个词都在同一楼才算;只中一个词的不算', r.total === 1 && floors(r) === '0', floors(r));
+    eq('T60.3 全角空格拆词结果相同', floors(await go('车站　伞')), '0');
+    eq('T60.4 不分大小写', floors(await go('umbrella')) + '/' + floors(await go('UMBRELLA 怀表')), '1/1');
+    const c0 = searchMod.searchStats.cleaned;
+    r = await go('  　 ');
+    check('T60.5 空查询不搜', r.total === 0 && r.results.length === 0 && searchMod.searchStats.cleaned === c0 && searchMod.parseQuery('').length === 0);
+    eq('T60.6 思维链里的词搜不到', (await go('暗号')).total, 0);
+    eq('T60.7 被剔除标签里的词搜不到', (await go('密钥')).total, 0);
+    check('T60.8 HTML 属性里的词搜不到,标签里的正文搜得到', (await go('highlightword')).total === 0 && (await go('属性词')).total === 0 && floors(await go('可见词')) === '3');
+    r = await go('车站');
+    const hid = r.results.find(x => x.index === 5);
+    check('T60.9 隐藏楼搜得到且带标记;结果按楼层顺序,带名字和是谁说的', floors(r) === '0,1,5' && hid?.hidden === true && r.results[0].hidden === false && r.results[0].isUser === true && r.results[1].isUser === false && r.results[1].name === 'Char', JSON.stringify(r.results.map(x => [x.index, x.hidden, x.isUser, x.name])));
+    r = await go('怀表');
+    const f4 = r.results.find(x => x.index === 4);
+    check('T60.10 一楼多处:命中处数 3,挨得近的两处合成一条摘录', f4.count === 3 && f4.snippets.length === 2 && f4.snippets[0].marks.length === 2, JSON.stringify(f4.snippets.map(s => s.marks)));
+    check('T60.11 摘录首尾省略号:开头命中的前面没有,中间的前后都有', f4.snippets[0].pre === false && f4.snippets[0].post === true && f4.snippets[1].pre === true && f4.snippets[1].post === true);
+    const sn = f4.snippets[1];
+    check('T60.12 摘录是命中词前后各约 30 字,高亮位置对得上;附带定位用的核心部分和命中词', sn.text.length === 62 && sn.text.slice(sn.marks[0][0], sn.marks[0][1]) === '怀表' && sn.word === '怀表' && sn.core === '乙才想起那只怀表的来历,于是', `${sn.text.length} ${sn.core}`);
+    const two = await go('怀表 来历');
+    check('T60.13 多个词的命中位置合起来按位置排', two.results[0].count === 4 && two.results[0].snippets[1].marks.length === 2, JSON.stringify(two.results[0].snippets.map(s => s.marks)));
+    // 缓存
+    const c1 = searchMod.searchStats.cleaned;
+    await go('车站'); await go('怀表');
+    eq('T60.14 第二次搜索不再净化', searchMod.searchStats.cleaned, c1);
+    chat[0].mes = '老陈改了主意,去了码头。';
+    r = await go('码头');
+    check('T60.15 正文改了之后只重新净化那一楼,搜到新内容', searchMod.searchStats.cleaned === c1 + 1 && floors(r) === '0' && (await go('伞')).total === 0, String(searchMod.searchStats.cleaned - c1));
+    await api.handlers.onChatChanged();
+    const c2 = searchMod.searchStats.cleaned;
+    await go('车站');
+    eq('T60.16 切换聊天后缓存清空;只净化原文里有这个词的楼', searchMod.searchStats.cleaned - c2, 2);
+    world.power = undefined;
+});
+
+T('T61 0 条时看一眼札记:正文、关键词、关键词别名', async () => {
+    await setupCaps(14); S({ autoRecord: false });
+    const d = data();
+    d.capsules[1].text = '老陈把旧怀表交给了甲';
+    d.capsules[3].keys = ['station', '镇子入口'];
+    d.capsules[5].points = [{ k: '物品', t: '一把旧伞', key: '旧伞/Parasol' }];
+    const q = (s) => searchMod.searchCapsules(ctxNow(), d, searchMod.parseQuery(s));
+    const r1 = q('旧怀表 老陈');
+    check('T61.1 札记正文里有:返回它现在的楼层范围', r1.length === 1 && r1[0].fi === idxOfCap(d.capsules[1]).fi && r1[0].ti === idxOfCap(d.capsules[1]).ti, JSON.stringify(r1));
+    check('T61.2 只有关键词别名里有也算(另起一项的、用「/」写的都算),不分大小写', q('镇子入口').length === 1 && q('镇子入口')[0].fi === idxOfCap(d.capsules[3]).fi && q('parasol')[0]?.fi === idxOfCap(d.capsules[5]).fi);
+    check('T61.3 多个词要全部出现', q('旧怀表 镇子入口').length === 0);
+    eq('T61.4 都没有', q('完全没有的词').length, 0);
+    // 面板:原文 0 条时才显示札记提示
+    api.panel.open('home'); api.panel.renderNow();
+    await clickBtn('[data-action="search-open"]');
+    await submitSearch('旧怀表');
+    const notes = sroot().querySelector('.mn-sr-notes');
+    check('T61.5 面板:原文没有、札记有 → 提示语 + 可点的楼号', !!notes && notes.querySelector('p').textContent === '原文里没有找到。这些楼的札记里提到了:' && notes.querySelectorAll('.mn-floor').length === 1
+        && notes.querySelector('.mn-floor').dataset.floor === String(idxOfCap(d.capsules[1]).fi) && notes.querySelector('.mn-floor').dataset.action === 'jump', notes?.outerHTML);
+    for (const cap of d.capsules) cap.text = '每一则都写到了旧怀表';
+    await submitSearch('旧怀表');
+    check('T61.6 最多列 8 处,更多的写「等 N 处」', sroot().querySelectorAll('.mn-sr-notes .mn-floor').length === 8 && sroot().querySelector('.mn-sr-note-list > span').textContent === `等 ${d.capsules.length} 处`, sroot().querySelector('.mn-sr-notes')?.textContent);
+    await submitSearch('完全没有的词');
+    check('T61.7 札记里也没有:只显示「没有找到」', sroot().querySelector('.mn-sr-state')?.textContent === '没有找到' && !sroot().querySelector('.mn-sr-notes'));
+    await submitSearch('用户说了');
+    check('T61.8 原文有结果时不混入札记', sroot().querySelectorAll('.mn-sr-card').length > 0 && !sroot().querySelector('.mn-sr-notes'));
+    api.panel.close();
+});
+
+T('T62 跳转:不存在 / 不支持 / 正常 / 忙;加载提示;在正文里定位', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    preload(10); // 20 楼
+    removeChatDom();
+    let r = await jumpMod.jumpToFloor(ctxNow(), 3);
+    eq('T62.1 酒馆没有执行指令的接口:不支持', r.reason, 'unsupported');
+    const slash = fakeSlash(); world.slash = slash;
+    const bad = [];
+    for (const i of [-1, 20, 1.5, NaN, '3', null]) bad.push((await jumpMod.jumpToFloor(ctxNow(), i)).reason);
+    check('T62.2 下标越界、不是整数:返回「不存在」并带当前楼数,不调用酒馆指令', bad.every(x => x === 'missing') && slash.calls.length === 0 && (await jumpMod.jumpToFloor(ctxNow(), 20)).total === 20, bad.join());
+    world.parser = { commands: {} };
+    r = await jumpMod.jumpToFloor(ctxNow(), 3);
+    check('T62.3 酒馆没有 chat-jump 这条指令:不支持,不调用', r.reason === 'unsupported' && slash.calls.length === 0);
+    world.parser = { commands: { 'chat-jump': {} } };
+    let started = 0;
+    r = await jumpMod.jumpToFloor(ctxNow(), 5, { onStart: () => { started++; } });
+    check('T62.4 正常:用 0 起的下标调用 /chat-jump,开始前回调一次', r.ok === true && slash.calls.length === 1 && slash.calls[0].text === '/chat-jump 5' && started === 1, JSON.stringify(slash.calls));
+    check('T62.4b 不让酒馆自己弹报错', slash.calls[0].o.handleParserErrors === false && slash.calls[0].o.handleExecutionErrors === false);
+    // 上一次没跑完时再调:忽略
+    let release; slash.hold = new Promise(res => { release = res; });
+    buildChatDom(20, { from: 10 }); // 前 10 楼还没加载
+    const p1 = jumpMod.jumpToFloor(ctxNow(), 2);
+    await sleep(10);
+    check('T62.5 目标楼还没渲染:显示「正在加载到第 N 楼…」', jumpTip()?.textContent === '正在加载到第 3 楼…' && jumpTip().parentElement === document.body, jumpTip()?.textContent);
+    const r2 = await jumpMod.jumpToFloor(ctxNow(), 7, { onStart: () => { started++; } });
+    check('T62.6 上一次没完成时再调被忽略', r2.reason === 'busy' && slash.calls.length === 2 && started === 1, `${r2.reason} ${slash.calls.length}`);
+    release(); slash.hold = null;
+    const r1 = await p1;
+    check('T62.7 跳完撤掉提示', r1.ok === true && !jumpTip());
+    await jumpMod.jumpToFloor(ctxNow(), 15);
+    check('T62.8 已渲染的楼不显示提示(跳完也没有残留)', !jumpTip() && slash.calls[slash.calls.length - 1].text === '/chat-jump 15');
+    slash.hold = new Promise(res => { release = res; });
+    const p3 = jumpMod.jumpToFloor(ctxNow(), 15); await sleep(10);
+    check('T62.8b 已渲染的楼:进行中也不显示提示', !jumpTip());
+    release(); slash.hold = null; await p3;
+    slash.fail = true;
+    r = await jumpMod.jumpToFloor(ctxNow(), 4);
+    check('T62.9 指令执行抛错:当作不支持,提示撤掉,之后还能再跳', r.reason === 'unsupported' && !jumpTip());
+    slash.fail = false;
+    eq('T62.9b 失败后不会一直占着', (await jumpMod.jumpToFloor(ctxNow(), 12)).ok, true);
+    // 在正文里定位
+    const box = buildChatDom(20, { htmlOf: (i) => i === 6
+        ? `<p>开头一段</p><details><summary>折叠块</summary><p>收起来的怀表</p></details>${'<p>填充</p>'.repeat(30)}<p>她<em>终于</em>找到了那只怀表,笑了。</p><p>结尾</p>`
+        : `第${i + 1}楼的正文` });
+    const scrolls = []; box.scrollTo = (o) => { scrolls.push(o); box.scrollTop = o.top; };
+    await jumpMod.jumpToFloor(ctxNow(), 6, { find: ['并不存在的核心部分', '怀表'] });
+    const target = [...box.querySelectorAll('.mes[mesid="6"] p')].find(p => p.textContent.includes('找到了那只怀表'));
+    const tr = target.getBoundingClientRect(), br = box.getBoundingClientRect();
+    check('T62.10 定位:核心部分找不到退到命中词,跳过收起的折叠块,把那一处滚到屏幕中间', scrolls.length === 1 && tr.top >= br.top && tr.bottom <= br.bottom, `${scrolls.length} ${tr.top - br.top}`);
+    scrolls.length = 0;
+    r = await jumpMod.jumpToFloor(ctxNow(), 6, { find: ['页面上没有的字'] });
+    check('T62.11 找不到:不动,不报错', r.ok === true && scrolls.length === 0);
+    r = await jumpMod.jumpToFloor(ctxNow(), 6, { find: '收起来的怀表' });
+    check('T62.12 只在收起的折叠块里有:当作找不到', r.ok === true && scrolls.length === 0);
+    box.scrollTo = () => { throw new Error('mock: 滚动出错'); };
+    r = await jumpMod.jumpToFloor(ctxNow(), 6, { find: '找到了那只怀表' });
+    check('T62.13 定位过程出任何异常都吞掉', r.ok === true);
+    jumpMod.resetJump(); removeChatDom();
+});
+
+T('T63 回到最新:跳转后出现、点了消失、滚回底部消失、切换聊天消失', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    preload(10);
+    const slash = fakeSlash(); world.slash = slash;
+    const box = buildChatDom(20);
+    const max = box.scrollHeight - box.clientHeight;
+    check('T63.0 前置:聊天区在底部,没有按钮', box.scrollTop === max && max === 1700 && !latestBtn(), `${box.scrollTop}/${max}`);
+    // 假指令不滚动:相当于平滑滚动还没起步,跳转完成时仍在底部
+    await jumpMod.jumpToFloor(ctxNow(), 0);
+    const b = latestBtn();
+    check('T63.1 跳转后出现:挂在 body 上,SVG 箭头 +「最新」,没有 emoji', !!b && b.parentElement === document.body && b.tagName === 'BUTTON' && !!b.querySelector('svg') && b.textContent === '最新');
+    await fireScroll(box);
+    check('T63.2 跳转刚完成还在底部:不会被立刻收掉', !!latestBtn());
+    box.scrollTop = 900; await fireScroll(box);
+    box.scrollTop = 0; await fireScroll(box);
+    check('T63.3 离开底部之后按钮还在', !!latestBtn());
+    box.scrollTop = max - 30; await fireScroll(box);
+    check('T63.4 用户自己滚回底部附近:自动消失', !latestBtn());
+    box.scrollTop = 0; await fireScroll(box);
+    check('T63.4b 消失后监听也撤了:再滚不会冒出来', !latestBtn());
+    // 点按钮
+    box.scrollTop = max;
+    await jumpMod.jumpToFloor(ctxNow(), 3);
+    box.scrollTop = 300; await fireScroll(box);
+    latestBtn().click(); await sleep(10);
+    check('T63.5 点了:聊天区滚到最底,按钮消失', box.scrollTop === max && !latestBtn(), String(box.scrollTop));
+    // 跳到的楼本身就在底部附近
+    await jumpMod.jumpToFloor(ctxNow(), 19);
+    check('T63.6 跳完仍在底部:不显示按钮', !latestBtn());
+    await jumpMod.jumpToFloor(ctxNow(), 17);
+    check('T63.6b 目标楼顶离底部只差一点(滚不动那么远):也不显示', !latestBtn());
+    // 切换聊天
+    await jumpMod.jumpToFloor(ctxNow(), 2);
+    check('T63.7 前置:按钮在', !!latestBtn());
+    await api.handlers.onChatChanged();
+    check('T63.8 切换聊天:按钮移除', !latestBtn());
+    box.scrollTop = 0; await fireScroll(box); box.scrollTop = max; await fireScroll(box);
+    check('T63.8b 监听也移除了(再滚没有反应、不报错)', !latestBtn());
+    // 跳转途中切了聊天:回来后不再摆按钮,提示撤掉
+    buildChatDom(20, { from: 10 });
+    let release; slash.hold = new Promise(res => { release = res; });
+    const p = jumpMod.jumpToFloor(ctxNow(), 1); await sleep(10);
+    check('T63.9 前置:加载提示在', !!jumpTip());
+    await api.handlers.onChatChanged();
+    check('T63.10 切换聊天:加载提示移除', !jumpTip());
+    release(); slash.hold = null; await p;
+    check('T63.11 途中切了聊天:回来后不摆按钮', !latestBtn());
+    // 不依赖悬浮球
+    S({ showFab: false }); api.handlers.onSettingsChanged();
+    const box2 = buildChatDom(20);
+    await jumpMod.jumpToFloor(ctxNow(), 0);
+    check('T63.12 悬浮球关掉时照样出现', !document.getElementById('mnemosyne-fab') && !!latestBtn());
+    S({ showFab: true }); api.handlers.onSettingsChanged();
+    jumpMod.resetJump(); removeChatDom(); box2.remove();
+});
+
+T('T64 面板里的楼号可点:札记、提醒、召回、长期记忆、锚点;点了之后', async () => {
+    await setupCaps(12); S({ autoRecord: false });
+    const slash = fakeSlash(); world.slash = slash;
+    removeChatDom();
+    const d = data();
+    // ── 札记列表 ──
+    api.panel.open('capsules'); api.panel.renderNow();
+    const live = d.capsules.filter(x => !x.folded);
+    const okAll = live.every(cap => {
+        const b = sroot().querySelector(`[data-cap="${cap.id}"] .mn-cap-meta .mn-floor`);
+        const { fi, ti } = idxOfCap(cap);
+        return b && b.dataset.action === 'jump' && b.dataset.floor === String(fi) && b.textContent === `第 ${fi + 1}–${ti + 1} 楼`;
+    });
+    check('T64.1 札记范围整个是一个按钮,下标 = 起始楼的 0 起下标(显示的是 1 起的楼号)', okAll && live.length === 10, sroot().querySelector('.mn-cap-meta')?.outerHTML);
+    check('T64.2 按钮里不套按钮;这一行其余文字照旧', !sroot().querySelector('button button') && / · \d+ tokens · /.test(sroot().querySelector('.mn-cap-meta').textContent));
+    const cap0 = live[live.length - 1], keepFrom = cap0.fromId;
+    cap0.fromId = 'gone-id'; api.panel.renderNow();
+    const metaGone = sroot().querySelector(`[data-cap="${cap0.id}"] .mn-cap-meta`);
+    check('T64.3 楼层缺失保持纯文字', metaGone.textContent.startsWith('楼层缺失') && !metaGone.querySelector('.mn-floor'), metaGone.outerHTML);
+    cap0.fromId = keepFrom;
+    // ── 提醒卡片 ──
+    seedAlerts(['attr', 'date']);
+    api.panel.open('home'); api.panel.renderNow();
+    const al = [...sroot().querySelectorAll('.mn-notes-alert .mn-note')];
+    const alOk = al.length === 2 && al.every(row => {
+        const a = d.alerts.find(x => x.kind === row.dataset.alert);
+        const ti = idxOfCap(d.capsules.find(c => c.id === a.capId)).ti;
+        const b = row.querySelector('b .mn-floor');
+        return b && b.dataset.floor === String(ti) && b.textContent === `第 ${ti + 1} 楼`;
+    });
+    check('T64.4 提醒里的「第 N 楼」:按钮下标 = N - 1', alOk, al[0]?.querySelector('b')?.outerHTML);
+    d.alerts = [];
+    // ── 长期记忆 ──
+    await recorder.foldNowExclusive(ctxNow());
+    const mem = data().memory;
+    mem.sections.people = "### 甲\n倾向:沉默\n当前:赶路\n来由:#4 甲's 事 → 变;#6–8 另一件事\n特征:左眼失明";
+    mem.sections.timeline = '#2 到站\n#3–5 同行\n没有楼号的一行';
+    mem.sections.now = '地点:站台(见 #7)\n在场:甲\n颜色是 a#12 这样的不算';
+    memMod.rebuildText(data()); inject.refreshInject(ctxNow());
+    api.panel.open('memory'); api.panel.renderNow();
+    const fl = (sel) => [...sroot().querySelectorAll(sel)].map(b => `${b.textContent}>${b.dataset.floor}`).join('|');
+    eq('T64.5 人物块「来由:#楼层」:#N 是 1 起的,下标 = N - 1;范围跳到起始楼;转义出来的 &#39; 不会被当成楼号', fl('.mn-person .mn-floor'), '#4>3|#6–8>5');
+    eq('T64.6 时间线行首的楼号', fl('[data-sec="timeline"] .mn-floor'), '#2>1|#3–5>2');
+    eq('T64.7 其他以「#数字」写出的楼号也转;紧挨字母数字的不算', fl('[data-sec="now"] .mn-floor'), '#7>6');
+    const chapBtn = sroot().querySelector('.mn-chap-no .mn-floor');
+    check('T64.8 前情每篇篇首的楼号', !!chapBtn && /^#\d+–\d+$/.test(chapBtn.textContent) && chapBtn.dataset.floor === String(Number(chapBtn.textContent.match(/#(\d+)/)[1]) - 1), chapBtn?.outerHTML);
+    check('T64.8b 人物块的文字没丢', sroot().querySelector('.mn-person').textContent.includes("甲's 事 → 变;") && sroot().querySelector('.mn-person').textContent.includes('左眼失明'));
+    // 锚点列表
+    if (sroot().querySelector('[data-action="toggle-akind"][data-kind="物品"]').getAttribute('aria-expanded') !== 'true') await clickBtn('[data-action="toggle-akind"][data-kind="物品"]');
+    const item = memMod.activeAnchors(data()).find(a => a.k === '物品');
+    data().memory.itemNow = { ...(data().memory.itemNow || {}), [item.id]: { t: '在甲手里', at: 9 } };
+    api.panel.renderNow();
+    const row = sroot().querySelector(`[data-action="pin-anchor"][data-id="${item.id}"]`).closest('.mn-anchor');
+    const afi = idxOfCap(item.cap).fi;
+    eq('T64.9 锚点行:现状的 #楼号 和出处范围都可点', [...row.querySelectorAll('.mn-floor')].map(b => `${b.textContent.replace(/–\d+$/, '')}>${b.dataset.floor}`).join('|'), `#9>8|#${afi + 1}>${afi}`);
+    // 编辑框里不含按钮标记
+    await clickBtn('[data-action="edit-mem"]');
+    const ta = sroot().querySelector('textarea[data-edit="mem"]');
+    check('T64.10 长期记忆编辑框里的文字一个字不改、不含按钮标记;编辑时页面上没有可点的楼号', ta.value.includes("来由:#4 甲's 事 → 变;#6–8 另一件事") && ta.value.includes('#2 到站') && !/mn-floor|<button|data-floor/.test(ta.value) && !sroot().querySelector('.mn-mem-sec .mn-floor'), ta.value.slice(0, 200));
+    check('T64.10b 存档没有被改', data().memory.sections.people.includes("来由:#4 甲's 事 → 变;#6–8 另一件事"));
+    await clickBtn('[data-action="cancel-edit"]');
+    // ── 概览页:召回的旧记录 ──
+    const fcap = data().capsules.find(x => x.folded);
+    inject.injectStats.last.recall = [{ id: fcap.id, range: '#999', hits: ['某词'], excerpt: 0 }, { id: 'no-such-cap', range: '#5–6', hits: ['某词'], excerpt: 0 }];
+    api.panel.open('home'); api.panel.renderNow();
+    if (sroot().querySelector('[data-action="toggle-inj"]').getAttribute('aria-expanded') !== 'true') await clickBtn('[data-action="toggle-inj"]');
+    const rec = [...sroot().querySelectorAll('.mn-inj-line')].filter(x => x.querySelector('.mn-inj-why'));
+    const ffi = idxOfCap(fcap).fi;
+    check('T64.11 召回的旧记录:楼层范围按札记现在的位置算、可点;札记不在了只显示当时的文字', rec.length === 2 && rec[0].querySelector('b .mn-floor')?.dataset.floor === String(ffi) && rec[0].querySelector('b').textContent.startsWith(`#${ffi + 1}`)
+        && !rec[1].querySelector('.mn-floor') && rec[1].querySelector('b').textContent === '#5–6', rec.map(x => x.querySelector('b').outerHTML).join());
+    // ── 点了之后 ──
+    api.panel.open('capsules'); api.panel.renderNow();
+    const main = sroot().querySelector('.mn-main');
+    const capA = data().capsules.filter(x => !x.folded).slice(-1)[0];
+    const btn = sroot().querySelector(`[data-cap="${capA.id}"] .mn-floor`);
+    btn.click(); await sleep(30);
+    check('T64.12 点楼号:面板收起,用起始楼的 0 起下标调用指令', !api.panel.isOpen() && slash.calls.length === 1 && slash.calls[0].text === `/chat-jump ${idxOfCap(capA).fi}`, JSON.stringify(slash.calls));
+    check('T64.12b 点楼号不会顺带展开那则札记', (api.panel.open(), !sroot().querySelector('.mn-cap.open')) && !!sroot().querySelector('.mn-cap'));
+    // 不存在
+    const b2 = sroot().querySelector('.mn-cap-meta .mn-floor');
+    b2.dataset.floor = '9999'; b2.click(); await sleep(30);
+    check('T64.13 楼已不存在:面板不收起,提示「第 N 楼已不存在(当前共 M 楼)」,不调用指令', api.panel.isOpen() && sroot().querySelector('.mn-toast').textContent === `第 10000 楼已不存在(当前共 ${chat.length} 楼)` && slash.calls.length === 1, sroot().querySelector('.mn-toast').textContent);
+    world.slash = undefined;
+    sroot().querySelector('.mn-cap-meta .mn-floor').click(); await sleep(30);
+    check('T64.14 不支持:面板不收起,提示一句', api.panel.isOpen() && sroot().querySelector('.mn-toast').textContent === '这个版本的酒馆不支持跳转楼层', sroot().querySelector('.mn-toast').textContent);
+    const failing = fakeSlash(); failing.fail = true; world.slash = failing;
+    sroot().querySelector('.mn-cap-meta .mn-floor').click(); await sleep(30);
+    check('T64.15 指令执行失败:面板重新打开并提示', api.panel.isOpen() && failing.calls.length === 1 && sroot().querySelector('.mn-toast').textContent === '这个版本的酒馆不支持跳转楼层');
+    check('T64.16 顶栏有搜索按钮(SVG 图标),四个页签下都在', ['home', 'capsules', 'memory', 'settings'].every(pg => { api.panel.open(pg); api.panel.renderNow(); const sb = sroot().querySelector('.mn-head [data-action="search-open"]'); return sb && sb.querySelector('svg') && sb.getAttribute('aria-label'); }));
+    void main;
+    api.panel.close(); jumpMod.resetJump();
+});
+
+T('T65 搜索视图:开关、状态保留、排序、分页、摘录展开、点了跳转、切换聊天清空', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    const gap = '。'.repeat(100);
+    for (let k = 1; k <= 60; k++) { pushFloor(true, k, `用户第${k}句,提到了怀表`); pushFloor(false, k, `角色第${k}段,没有那个词`); }
+    chat[6].mes = ['一', '二', '三', '四', '五'].map(n => `于是她又看了看怀表${n}号然后才走开了`).join(gap); // 第 7 楼:5 处,互相隔得远
+    chat[0].is_system = true;
+    chat[2].name = '<b>甲</b>';
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 's'); await api.whenIdle();
+    const slash = fakeSlash(); world.slash = slash;
+    removeChatDom();
+    const main = () => sroot().querySelector('.mn-main');
+    const cards = () => [...sroot().querySelectorAll('.mn-sr-card')];
+    // 进入
+    api.panel.open('settings'); api.panel.renderNow();
+    main().scrollTop = 300;
+    await clickBtn('[data-action="search-open"]');
+    const inp = () => sroot().querySelector('input[data-search="q"]');
+    check('T65.1 进入搜索视图:主区域换成搜索框,页签栏保持原样', !!inp() && !sroot().querySelector('.mn-group') && sroot().querySelector('.mn-tab.active')?.dataset.page === 'settings' && sroot().querySelectorAll('.mn-tab').length === 4);
+    check('T65.2 搜索框:form 包着 type=search / enterkeyhint=search 的输入框,右边一个搜索按钮(SVG)', inp().type === 'search' && inp().getAttribute('enterkeyhint') === 'search' && inp().closest('form')?.dataset.form === 'search'
+        && inp().nextElementSibling?.type === 'submit' && !!inp().nextElementSibling.querySelector('svg'));
+    check('T65.3 还没有结果时自动聚焦输入框', sroot().activeElement === inp());
+    // 空查询
+    const c0 = searchMod.searchStats.cleaned;
+    await submitSearch('  　');
+    check('T65.4 空查询不搜', searchMod.searchStats.cleaned === c0 && !cards().length);
+    // 搜
+    inp().focus();
+    await submitSearch('怀表', 0);
+    check('T65.5 搜索进行中显示「正在搜索…」', sroot().querySelector('.mn-sr-state')?.textContent === '正在搜索…');
+    await sleep(150);
+    check('T65.6 触发后输入框失焦(键盘收起),搜索词还在框里', sroot().activeElement !== inp() && inp().value === '怀表');
+    eq('T65.7 结果头部「N 楼命中」', sroot().querySelector('.mn-sr-count')?.textContent, '60 楼命中');
+    check('T65.8 先显示 50 楼,底下「显示其余 N 楼」', cards().length === 50 && sroot().querySelector('[data-action="search-all"]')?.textContent === '显示其余 10 楼');
+    const first = cards()[0];
+    check('T65.9 卡片头:第 N 楼、发言人、隐藏楼带「已隐藏」', first.dataset.floor === '0' && first.querySelector('.mn-sr-no').textContent === '第 1 楼' && first.querySelector('.mn-sr-who').textContent === 'User' && first.querySelector('.mn-sr-hid')?.textContent === '已隐藏' && !cards()[2].querySelector('.mn-sr-hid'));
+    check('T65.10 输出都转义:名字里的标签不会变成元素', cards()[1].querySelector('.mn-sr-who').textContent === '<b>甲</b>' && !cards()[1].querySelector('.mn-sr-who b'));
+    check('T65.11 命中词用 mark 高亮', first.querySelector('.mn-sr-snip mark')?.textContent === '怀表' && first.querySelector('.mn-sr-snip').textContent === '用户第1句,提到了怀表');
+    const c7 = () => cards().find(x => x.dataset.floor === '6');
+    check('T65.12 一楼最多叠 3 条摘录,多的「展开本楼其余 N 处」', c7().querySelectorAll('.mn-sr-snip').length === 3 && c7().querySelector('[data-action="search-snips"]')?.textContent === '展开本楼其余 2 处' && c7().querySelector('.mn-sr-snip').textContent.endsWith('…'));
+    c7().querySelector('[data-action="search-snips"]').click(); await sleep(30);
+    check('T65.13 点了原地展开,不触发跳转', c7().querySelectorAll('.mn-sr-snip').length === 5 && !c7().querySelector('[data-action="search-snips"]') && api.panel.isOpen() && slash.calls.length === 0);
+    // 排序
+    const c1 = searchMod.searchStats.cleaned;
+    const ord = () => sroot().querySelector('[data-action="search-order"]');
+    check('T65.14 默认最早在前', ord().textContent === '最早在前');
+    ord().click(); await sleep(30);
+    check('T65.15 切换排序:只把现有结果倒过来,不重新搜', ord().textContent === '最新在前' && cards()[0].dataset.floor === '118' && cards().length === 50 && searchMod.searchStats.cleaned === c1 && fx.calls.batch === 0);
+    await clickBtn('[data-action="search-all"]');
+    check('T65.16 「显示其余」:全部展开', cards().length === 60 && !sroot().querySelector('[data-action="search-all"]') && cards()[59].dataset.floor === '0');
+    // 后台重绘不把结果滚回顶上
+    main().scrollTop = 240;
+    busMod.emitChange(); await sleep(60); api.panel.renderNow();
+    eq('T65.17 后台重绘后滚动位置不变', main().scrollTop, 240);
+    // 点摘录:跳转并把摘录交给定位
+    const box = buildChatDom(120, { htmlOf: (i) => i === 6 ? `<p>于是她又看了看怀表一号然后才走开了</p>${'<p>填充</p>'.repeat(40)}<p>于是她又看了看怀表四号然后才走开了</p>` : `第${i + 1}楼` });
+    const scrolls = []; box.scrollTo = (o) => { scrolls.push(o); box.scrollTop = o.top; };
+    c7().querySelectorAll('.mn-sr-snip')[3].click(); await sleep(40);
+    const p4 = [...box.querySelectorAll('.mes[mesid="6"] p')].find(p => p.textContent.includes('怀表四号'));
+    check('T65.18 点某条摘录:面板收起,跳到那一楼,并滚到那条摘录所在的位置', !api.panel.isOpen() && slash.calls.length === 1 && slash.calls[0].text === '/chat-jump 6' && scrolls.length === 1
+        && p4.getBoundingClientRect().top >= box.getBoundingClientRect().top && p4.getBoundingClientRect().bottom <= box.getBoundingClientRect().bottom, `${slash.calls.length} ${scrolls.length}`);
+    check('T65.18b 跳转成功后出现「回到最新」', !!latestBtn());
+    // 收起再打开:原样
+    api.panel.open();
+    check('T65.19 面板收起再打开:还在搜索视图,搜索词、结果、排序、展开的卡片都在', inp()?.value === '怀表' && cards().length === 60 && ord().textContent === '最新在前' && c7().querySelectorAll('.mn-sr-snip').length === 5 && sroot().querySelector('.mn-sr-count').textContent === '60 楼命中');
+    eq('T65.20 结果区滚动位置还在', main().scrollTop, 240);
+    check('T65.21 刚点过的那张卡片有标记,点的那条摘录也有', sroot().querySelectorAll('.mn-sr-card.last').length === 1 && c7().classList.contains('last') && c7().querySelectorAll('.mn-sr-snip')[3].classList.contains('last') && c7().querySelectorAll('.mn-sr-snip.last').length === 1);
+    check('T65.21b 没有结果在等时重新打开不抢焦点', sroot().activeElement !== inp());
+    // 点卡片头:跳到楼顶
+    scrolls.length = 0;
+    cards().find(x => x.dataset.floor === '10').querySelector('.mn-sr-top').click(); await sleep(40);
+    check('T65.22 点卡片头:跳到那一楼的楼顶(不做定位)', !api.panel.isOpen() && slash.calls[1]?.text === '/chat-jump 10' && scrolls.length === 0);
+    api.panel.open();
+    check('T65.22b 标记换到新点的那张', sroot().querySelector('.mn-sr-card.last')?.dataset.floor === '10' && !sroot().querySelector('.mn-sr-snip.last'));
+    // 关闭搜索视图
+    await clickBtn('[data-action="search-close"]');
+    check('T65.23 关掉搜索视图:回到原来那一页、原来的滚动位置', !inp() && !!sroot().querySelector('.mn-group') && main().scrollTop === 300, String(main().scrollTop));
+    await clickBtn('[data-action="search-open"]');
+    check('T65.24 再进来:搜索词和结果还在,不自动聚焦', inp().value === '怀表' && cards().length === 60 && sroot().activeElement !== inp());
+    // 点页签也等于关掉
+    await clickBtn('[data-action="tab"][data-page="capsules"]');
+    check('T65.25 点页签:关掉搜索视图去那一页', !inp() && sroot().querySelector('.mn-tab.active').dataset.page === 'capsules' && sroot().querySelector('.mn-page-head h2')?.textContent === '札记');
+    await clickBtn('[data-action="search-open"]');
+    check('T65.25b 顶栏搜索按钮在搜索视图里有「正在用」的状态', sroot().querySelector('.mn-head-search').classList.contains('on'));
+    // 没有往聊天数据里存东西
+    check('T65.26 搜索和跳转不往聊天数据里存任何东西', !JSON.stringify(ctxNow().chatMetadata).includes('怀表') && chat.every(m => !JSON.stringify(m.extra || {}).includes('怀表')));
+    // 切换聊天
+    const c2 = searchMod.searchStats.cleaned;
+    await api.handlers.onChatChanged();
+    check('T65.27 切换聊天:退出搜索视图,「回到最新」移除', !inp() && !latestBtn() && sroot().querySelector('.mn-page-head h2')?.textContent === '札记' && !sroot().querySelector('.mn-head-search').classList.contains('on'));
+    await clickBtn('[data-action="search-open"]');
+    check('T65.28 切换聊天后搜索词、结果清空', inp().value === '' && !cards().length && !sroot().querySelector('.mn-sr-count') && sroot().activeElement === inp());
+    await submitSearch('怀表');
+    eq('T65.29 净化缓存也清了:原文里有这个词的楼都要重新净化', searchMod.searchStats.cleaned - c2, chat.filter(m => String(m.mes).includes('怀表')).length);
+    // 正在输入时后台重绘不打断
+    inp().focus(); inp().value = '打到一半'; inp().dispatchEvent(new Event('input', { bubbles: true }));
+    const n0 = panelMod.panelStats.renders;
+    busMod.emitChange(); await sleep(60);
+    check('T65.30 输入框聚焦时后台重绘照旧跳过', panelMod.panelStats.renders === n0 && inp().value === '打到一半' && sroot().activeElement === inp());
+    inp().blur();
+    api.panel.close(); jumpMod.resetJump(); removeChatDom();
 });
 
 async function runAll() {

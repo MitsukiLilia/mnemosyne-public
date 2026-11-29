@@ -16,6 +16,8 @@ import { chapterViews } from '../core/chapters.js';
 import { fetchCustomApiModels } from '../core/llm.js';
 import { parseExcludeTags, textPurificationDegraded } from '../core/purify.js';
 import { POINT_KINDS, SECTION_KEYS, SECTION_TITLES } from '../core/prompts.js';
+import { jumpToFloor } from '../core/jump.js';
+import { clearSearchCache, parseQuery, searchCapsules, searchChat } from '../core/search.js';
 import * as I from './icons.js';
 
 const CSS_URL = new URL('./panel.css', import.meta.url).href;
@@ -37,6 +39,35 @@ const pageHead = (title, sub, extra = '') => `<div class="mn-page-head"><h2>${es
 const dots = '<i class="mn-dots" aria-hidden="true"></i>';
 const pearl = '<span class="mn-pearl" aria-hidden="true"></span>';
 
+// ── 可点的楼号 ──
+// 楼号渲染成小按钮,点了跳到那一楼(data-floor 是 0 起的楼层下标;范围整个是一个按钮,跳到起始楼)。
+// 面板里写出来的楼号一律从 1 起:「第 N 楼」和长期记忆里的「#N」是同一套数,下标 = N - 1。
+const floorBtn = (index, label) => `<button class="mn-floor" data-action="jump" data-floor="${Number(index)}">${esc(label)}</button>`;
+const rangeLabel = (fi, ti) => (fi === ti ? `第 ${fi + 1} 楼` : `第 ${fi + 1}–${ti + 1} 楼`);
+/** 「#12」「#12–14」这样的标签 → 按钮;认不出数字就照原样输出文字。 */
+const hashBtn = (label) => { const m = String(label || '').match(/#(\d+)/); return m ? floorBtn(Number(m[1]) - 1, label) : esc(label); };
+/**
+ * 一段文字里的「#数字」「#数字–数字」转成按钮,其余部分照常转义。只用于展示,编辑框和存档不经过这里。
+ * 前面紧挨着字母、数字或 & 的不算楼号(颜色值、实体之类)。
+ */
+const FLOOR_REF_RE = /#(\d{1,6})(?:\s*[–—~-]\s*#?(\d{1,6}))?/g;
+function linkFloors(text, br = false) {
+    const src = String(text ?? '');
+    const plain = (t) => (br ? nl2br(t) : esc(t));
+    let out = '', last = 0;
+    for (const m of src.matchAll(FLOOR_REF_RE)) {
+        if (m.index > 0 && /[A-Za-z0-9&]/.test(src[m.index - 1])) continue;
+        out += plain(src.slice(last, m.index)) + floorBtn(Number(m[1]) - 1, m[0]);
+        last = m.index + m[0].length;
+    }
+    return out + plain(src.slice(last));
+}
+
+const SEARCH_PAGE = 50;   // 结果先显示这么多楼
+const SNIPPETS_SHOWN = 3; // 每楼先显示这么多条摘录
+const NOTE_HITS_SHOWN = 8;
+const newSearch = () => ({ open: false, q: '', results: null, total: 0, noteHits: [], desc: false, all: false, cards: new Set(), last: null, busy: false, seq: 0, backTop: 0 });
+
 const TABS = [
     { id: 'home', label: '首页', icon: I.ICON_HOME },
     { id: 'capsules', label: '札记', icon: I.ICON_NOTE },
@@ -48,9 +79,12 @@ export function createPanel({ getCtx, onSettingsChanged }) {
     let host = null, shadow = null, root = null, body = null, mql = null, unsub = null;
     let page = 'home';
     let raf = 0;
+    let pendingTop = null; // 下一次重绘后主区域要滚到的位置(进出搜索视图、重新打开面板时用)
+    let closedTop = null;  // 面板收起时主区域的滚动位置
     const ui = {
         expanded: new Set(), editingCap: null, editingMem: false, confirmDel: null, confirmRestore: false, confirmClear: false,
         editingFacts: false, factsDraft: '', factsHint: '', factsFocus: false, alertsOpen: false,
+        search: newSearch(), // 聊天搜索:全在内存里,面板收起再打开原样还在,切换聊天时清空
         capLimit: 30, memOpen: new Set(), anchorOpen: new Set(), anchorLimits: {}, retiredOpen: false, srcOpen: false, injOpen: false, scan: null, tagScan: null, models: { loading: false, list: [], error: '' }, toast: '',
     };
 
@@ -69,6 +103,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             <div class="mn-head-top">
                 <span class="mn-head-side">${I.DECO_SPARK}</span>
                 <h1 class="mn-title">Mnemosyne</h1>
+                <button class="mn-icon-btn mn-head-search" data-action="search-open" aria-label="搜索当前聊天" title="搜索当前聊天">${I.ICON_SEARCH}</button>
                 <button class="mn-icon-btn" data-action="close" aria-label="关闭">${I.ICON_CLOSE}</button>
             </div>
             <div class="mn-head-orn">${I.DECO_FLOURISH}<span class="mn-bow-wrap">${I.DECO_BOW}</span></div>
@@ -152,13 +187,15 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             const byId = new Map(activeAnchors(peekData(c)).map(a => [a.id, a]));
             const capById = new Map(peekData(c)?.capsules.map(x => [x.id, x]) || []);
             const recallTitle = (id) => capById.get(id)?.title || '(无标题)';
+            // 楼号按札记现在的位置算(注入之后删过楼的话,当时记下的数字可能已经偏了);札记不在了就只显示当时的文字
+            const recallRange = (r) => { const cap = capById.get(r.id); return cap ? anchorRangeHtml(c, cap) : esc(r.range || ''); };
             const anchorLineOf = (id) => { const a = byId.get(id); return a ? `${a.k}:${a.t}` : id; };
             html += `<div class="mn-src-body"><p class="mn-hint">注入的人物(${st.peopleIn.length}):${st.peopleIn.length ? esc(st.peopleIn.join('、')) : '无'}${st.peopleOut ? `,另有 ${st.peopleOut} 人没提到、未注入` : ''}</p>
                 <p class="mn-hint">注入的锚点(${st.anchorsIn.length}):</p>${st.anchorsIn.slice(0, 40).map(id => `<div class="mn-inj-line">${esc(anchorLineOf(id))}</div>`).join('') || '<div class="mn-inj-line">无</div>'}
                 ${st.anchorsIn.length > 40 ? `<div class="mn-inj-line">……还有 ${st.anchorsIn.length - 40} 条</div>` : ''}
                 <p class="mn-hint">被筛掉的锚点(${st.anchorsOut.length}):</p>${st.anchorsOut.slice(0, 40).map(o => `<div class="mn-inj-line"><b>${WHY_LABEL[o.why] || o.why}</b> ${esc(anchorLineOf(o.id))}</div>`).join('') || '<div class="mn-inj-line">无</div>'}
                 ${st.anchorsOut.length > 40 ? `<div class="mn-inj-line">……还有 ${st.anchorsOut.length - 40} 条</div>` : ''}
-                <p class="mn-hint">召回的旧记录(${(st.recall || []).length}):</p>${(st.recall || []).map(r => `<div class="mn-inj-line"><b>${esc(r.range || '')}</b> ${esc(recallTitle(r.id))}<span class="mn-anchor-meta mn-inj-why">命中:${esc(r.hits.join('、'))}${r.excerpt ? `·附原文 ${r.excerpt} 字` : ''}</span></div>`).join('') || '<div class="mn-inj-line">无</div>'}</div>`;
+                <p class="mn-hint">召回的旧记录(${(st.recall || []).length}):</p>${(st.recall || []).map(r => `<div class="mn-inj-line"><b>${recallRange(r)}</b> ${esc(recallTitle(r.id))}<span class="mn-anchor-meta mn-inj-why">命中:${esc(r.hits.join('、'))}${r.excerpt ? `·附原文 ${r.excerpt} 字` : ''}</span></div>`).join('') || '<div class="mn-inj-line">无</div>'}</div>`;
         }
         return html + '</section>';
     }
@@ -167,7 +204,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
     const ALERT_SHOW = 3;
     function alertRow(c, a) {
         const no = alertFloorNo(c, a);
-        const at = no ? `第 ${no} 楼` : '';
+        const at = no ? floorBtn(no - 1, `第 ${no} 楼`) : '';
         const link = (action, label, icon = '') => `<button class="mn-link" data-action="${action}" data-id="${esc(a.id)}">${icon}<span>${label}</span></button>`;
         let title, lines, links, small;
         if (a.kind === 'date') {
@@ -275,9 +312,10 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         <div class="mn-links"><button class="mn-link" data-action="restore-hidden">${I.ICON_EYE}<span>${ui.confirmRestore ? '再点一次确认恢复' : '恢复全部隐藏'}</span></button></div>`;
     }
 
-    function capRange(c, cap) {
+    /** 札记的楼层范围:按现在的位置解析(不用存档里的旧数字),整个范围是一个按钮;解析不到时是纯文字「楼层缺失」。 */
+    function capRangeHtml(c, cap) {
         const { fi, ti } = resolveCapsule(c, cap);
-        return fi >= 0 ? (fi === ti ? `第 ${fi + 1} 楼` : `第 ${fi + 1}–${ti + 1} 楼`) : '楼层缺失';
+        return fi >= 0 ? floorBtn(fi, rangeLabel(fi, ti)) : '楼层缺失';
     }
 
     function capsulesPage(c, s) {
@@ -298,9 +336,10 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             html += `<section class="mn-cap${open ? ' open' : ''}" data-cap="${esc(cap.id)}">
                 <button class="mn-cap-head" data-action="toggle-cap" data-id="${esc(cap.id)}" aria-expanded="${open}">
                     <span class="mn-cap-main"><span class="mn-cap-title">${esc(cap.title || '(无标题)')}</span>
-                    <span class="mn-cap-meta">${esc(capRange(c, cap))} · ${Number(cap.tokens) || 0} tokens · ${fmtTime(cap.ts)}</span></span>
+                    <span class="mn-cap-meta-slot" aria-hidden="true"></span></span>
                     <span class="mn-chev${open ? ' down' : ''}">${I.ICON_CHEVRON}</span>
-                </button>`;
+                </button>
+                <div class="mn-cap-meta">${capRangeHtml(c, cap)}<span> · ${Number(cap.tokens) || 0} tokens · ${fmtTime(cap.ts)}</span></div>`;
             if (open) {
                 if (editing) {
                     html += `<div class="mn-cap-body"><input class="mn-input" data-edit="title" value="${esc(cap.title)}" placeholder="标题">
@@ -323,10 +362,10 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         return html;
     }
 
-    function anchorRange(c, cap) {
+    function anchorRangeHtml(c, cap) {
         const { fi, ti } = resolveCapsule(c, cap);
         if (fi < 0) return '楼层缺失';
-        return fi === ti ? `#${fi + 1}` : `#${fi + 1}–${ti + 1}`;
+        return floorBtn(fi, fi === ti ? `#${fi + 1}` : `#${fi + 1}–${ti + 1}`);
     }
 
     const ANCHOR_STEP = 30;
@@ -350,10 +389,10 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             html += '<div class="mn-agroup-body">';
             for (const a of group.slice(0, limit)) {
                 const itemMeta = a.k === '物品'
-                    ? `${a.d ? `<span class="mn-anchor-meta">来历 · ${esc(a.d)}</span>` : ''}${a.now?.t ? `<span class="mn-anchor-meta">现状 · ${esc(a.now.t)}${a.now.at ? ` #${esc(a.now.at)}` : ''}</span>` : ''}`
+                    ? `${a.d ? `<span class="mn-anchor-meta">来历 · ${esc(a.d)}</span>` : ''}${a.now?.t ? `<span class="mn-anchor-meta">现状 · ${esc(a.now.t)}${a.now.at ? ` ${hashBtn(`#${a.now.at}`)}` : ''}</span>` : ''}`
                     : '';
                 html += `<div class="mn-anchor">${pearl}
-                    <span class="mn-anchor-main"><span class="mn-anchor-text">${esc(a.t)}</span>${itemMeta}<span class="mn-anchor-meta">${esc(anchorRange(c, a.cap))}${a.key ? ` · ${esc(a.key)}` : ''}</span></span>
+                    <span class="mn-anchor-main"><span class="mn-anchor-text">${esc(a.t)}</span>${itemMeta}<span class="mn-anchor-meta">${anchorRangeHtml(c, a.cap)}${a.key ? ` · ${esc(a.key)}` : ''}</span></span>
                     <button class="mn-mini mn-mini-pin" data-action="pin-anchor" data-id="${esc(a.id)}" aria-label="钉住" title="钉住">${I.ICON_PIN}</button>
                     <button class="mn-mini" data-action="retire-anchor" data-id="${esc(a.id)}" aria-label="撤下" title="撤下">${I.ICON_RETIRE}</button></div>`;
             }
@@ -383,7 +422,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         const paras = bulletLines(text);
         const long = views.length > 1 || paras.length > 2 || text.length > 150;
         const open = ui.memOpen.has('prelude');
-        const chap = ({ ch, label }) => `<div class="mn-chap">${label ? `<span class="mn-anchor-meta mn-chap-no">${esc(label)}</span>` : ''}${bulletLines(ch.text).map(p => `<p>${esc(p)}</p>`).join('')}</div>`;
+        const chap = ({ ch, label }) => `<div class="mn-chap">${label ? `<span class="mn-anchor-meta mn-chap-no">${hashBtn(label)}</span>` : ''}${bulletLines(ch.text).map(p => `<p>${linkFloors(p)}</p>`).join('')}</div>`;
         return `<div class="mn-prose${long && !open ? ' clamp' : ''}">${views.map(chap).join('')}</div>${long ? moreLink('prelude', open) : ''}`;
     }
 
@@ -394,14 +433,14 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         const shown = long && !open ? lines.slice(0, COLLAPSE_LINES) : lines;
         const rows = shown.map(l => {
             const m = l.match(/^(#\d+(?:\s*[–—~-]\s*#?\d+)?)\s*[:：]?\s*(.*)$/);
-            return m ? `<div class="mn-tl">${pearl}<span class="mn-tl-no">${esc(m[1].replace(/\s+/g, ''))}</span>${dots}<span class="mn-tl-t">${esc(m[2])}</span></div>`
-                : `<div class="mn-tl mn-tl-raw">${pearl}<span class="mn-tl-t">${esc(l)}</span></div>`;
+            return m ? `<div class="mn-tl">${pearl}<span class="mn-tl-no">${hashBtn(m[1].replace(/\s+/g, ''))}</span>${dots}<span class="mn-tl-t">${linkFloors(m[2])}</span></div>`
+                : `<div class="mn-tl mn-tl-raw">${pearl}<span class="mn-tl-t">${linkFloors(l)}</span></div>`;
         }).join('');
         return `<div class="mn-tls">${rows}</div>${long ? moreLink('timeline', open) : ''}`;
     }
 
     function linesHtml(text) {
-        return `<div class="mn-tls">${bulletLines(text).map(l => `<div class="mn-tl mn-tl-raw">${pearl}<span class="mn-tl-t">${esc(l)}</span></div>`).join('')}</div>`;
+        return `<div class="mn-tls">${bulletLines(text).map(l => `<div class="mn-tl mn-tl-raw">${pearl}<span class="mn-tl-t">${linkFloors(l)}</span></div>`).join('')}</div>`;
     }
 
     function peopleHtml(text) {
@@ -413,8 +452,8 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             if (!rows.length) return null;
             return { name: lines[0].replace(/^###\s+/, ''), rows };
         });
-        if (!blocks.length || parsed.some(x => !x)) return `<p class="mn-raw">${nl2br(text)}</p>`;
-        return parsed.map(p => `<div class="mn-person">${pearl}<div class="mn-person-name">${esc(p.name)}</div><div class="mn-person-rows">${p.rows.map(r => `<div class="mn-lead mn-lead-fix"><span class="mn-lead-label">${r[1]}</span>${dots}<span class="mn-lead-val mn-lead-val-l">${esc(r[2])}</span></div>`).join('')}</div></div>`).join('');
+        if (!blocks.length || parsed.some(x => !x)) return `<p class="mn-raw">${linkFloors(text, true)}</p>`;
+        return parsed.map(p => `<div class="mn-person">${pearl}<div class="mn-person-name">${esc(p.name)}</div><div class="mn-person-rows">${p.rows.map(r => `<div class="mn-lead mn-lead-fix"><span class="mn-lead-label">${r[1]}</span>${dots}<span class="mn-lead-val mn-lead-val-l">${linkFloors(r[2])}</span></div>`).join('')}</div></div>`).join('');
     }
 
     // ── 不会变的事实:长期记忆页最上面,没有长期记忆时也显示 ──
@@ -563,6 +602,72 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         </section>`;
     }
 
+    // ── 聊天搜索:顶栏的搜索按钮进来,主区域换成搜索框 + 结果,页签栏不变 ──
+    function snippetHtml(sn) {
+        let out = '', last = 0;
+        for (const [a, b] of sn.marks) { out += esc(sn.text.slice(last, a)) + `<mark>${esc(sn.text.slice(a, b))}</mark>`; last = b; }
+        return `${sn.pre ? '…' : ''}${out}${esc(sn.text.slice(last))}${sn.post ? '…' : ''}`;
+    }
+    function searchCard(r, sv) {
+        const open = sv.cards.has(r.index);
+        const shown = open ? r.snippets : r.snippets.slice(0, SNIPPETS_SHOWN);
+        const isLast = sv.last?.floor === r.index;
+        let html = `<section class="mn-sr-card${isLast ? ' last' : ''}" data-floor="${r.index}">
+            <button class="mn-sr-top" data-action="jump" data-floor="${r.index}" data-from="search"><span class="mn-sr-no">第 ${r.index + 1} 楼</span><span class="mn-sr-who">${esc(r.name)}</span>${r.hidden ? '<span class="mn-sr-hid">已隐藏</span>' : ''}</button>`;
+        shown.forEach((sn, k) => {
+            html += `<button class="mn-sr-snip${isLast && sv.last.sn === k ? ' last' : ''}" data-action="jump" data-floor="${r.index}" data-from="search" data-sn="${k}">${snippetHtml(sn)}</button>`;
+        });
+        if (r.snippets.length > shown.length) html += `<button class="mn-link mn-link-l mn-sr-more" data-action="search-snips" data-floor="${r.index}"><span>展开本楼其余 ${r.snippets.length - shown.length} 处</span></button>`;
+        return html + '</section>';
+    }
+    function searchPage(c) {
+        const sv = ui.search;
+        let html = `<div class="mn-sr-bar"><form class="mn-sr-form" data-form="search" role="search">
+                <input class="mn-input" type="search" enterkeyhint="search" data-search="q" value="${esc(sv.q)}" placeholder="搜这个聊天的原文,多个词用空格隔开" aria-label="搜索当前聊天" autocomplete="off" spellcheck="false">
+                <button class="mn-sr-go" type="submit" aria-label="搜索" title="搜索">${I.ICON_SEARCH}</button></form>
+            <button class="mn-mini mn-sr-x" data-action="search-close" aria-label="关闭搜索" title="关闭搜索">${I.ICON_CLOSE}</button></div>`;
+        if (sv.busy) return html + '<p class="mn-sr-state">正在搜索…</p>';
+        if (!sv.results) return html + '<p class="mn-sr-state">搜的是每一楼的正文,思维链和状态栏不算在内。</p>';
+        if (!sv.results.length) {
+            if (!sv.noteHits.length) return html + '<p class="mn-sr-state">没有找到</p>';
+            const btns = sv.noteHits.slice(0, NOTE_HITS_SHOWN).map(n => floorBtn(n.fi, rangeLabel(n.fi, n.ti))).join('');
+            return html + `<div class="mn-sr-notes"><p>原文里没有找到。这些楼的札记里提到了:</p><div class="mn-sr-note-list">${btns}${sv.noteHits.length > NOTE_HITS_SHOWN ? `<span>等 ${sv.noteHits.length} 处</span>` : ''}</div></div>`;
+        }
+        const list = sv.desc ? sv.results.slice().reverse() : sv.results;
+        const shown = sv.all ? list : list.slice(0, SEARCH_PAGE);
+        html += `<div class="mn-sr-head"><span class="mn-sr-count">${sv.total} 楼命中</span><button class="mn-link mn-sr-order" data-action="search-order" aria-label="切换排序">${I.ICON_SWAP}<span>${sv.desc ? '最新在前' : '最早在前'}</span></button></div>`;
+        html += shown.map(r => searchCard(r, sv)).join('');
+        if (list.length > shown.length) html += `<button class="mn-btn mn-btn-wide" data-action="search-all">显示其余 ${list.length - shown.length} 楼</button>`;
+        return html;
+    }
+    async function runSearch() {
+        const sv = ui.search;
+        const c = ctx();
+        const terms = parseQuery(sv.q);
+        root.querySelector('input[data-search="q"]')?.blur(); // 手机键盘收起,不挡结果
+        if (!terms.length || !c.chat) return;                  // 空查询不搜
+        const seq = ++sv.seq;
+        Object.assign(sv, { busy: true, results: null, total: 0, noteHits: [], all: false, cards: new Set(), last: null });
+        render();
+        await new Promise(r => setTimeout(r, 16)); // 先让「正在搜索…」画出来:几百楼首次净化要一会儿
+        let res = null;
+        try { res = await searchChat(c, terms, getSettings(c).excludeTags, () => seq !== sv.seq || ui.search !== sv); }
+        catch (err) { console.warn('[Mnemosyne] 搜索失败', err); if (seq === sv.seq && ui.search === sv) { sv.busy = false; toast('搜索失败:' + (err?.message || err)); } return; }
+        if (!res || seq !== sv.seq || ui.search !== sv) return; // 期间又搜了一次,或者切了聊天
+        sv.busy = false; sv.results = res.results; sv.total = res.total;
+        if (!res.total) sv.noteHits = searchCapsules(c, peekData(c), terms); // 只在 0 条时看一眼札记
+        pendingTop = 0;
+        if (isOpen()) render();
+    }
+    /** 切换聊天:搜索词、结果、净化缓存都清掉,退出搜索视图。 */
+    function resetChat() {
+        const was = ui.search.open;
+        ui.search = newSearch();
+        clearSearchCache();
+        if (was) pendingTop = 0;
+        if (was && isOpen()) render();
+    }
+
     // ── 渲染 ──
     function render() {
         if (!root) return;
@@ -573,12 +678,15 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         beginEvent(c);
         let content = '';
         if (!c.chatMetadata) content = `<section class="mn-empty"><p>请先打开一个聊天。</p></section>`;
+        else if (ui.search.open) content = searchPage(c);
         else if (page === 'home') content = homePage(c, s);
         else if (page === 'capsules') content = capsulesPage(c, s);
         else if (page === 'memory') content = memoryPage(c, s);
         else content = settingsPage(c, s);
         const scroller = body;
-        const top = scroller?.scrollTop || 0;
+        const top = pendingTop ?? (scroller?.scrollTop || 0); // 后台重绘时原地不动,正在看的搜索结果不会被滚回顶上
+        pendingTop = null;
+        root.querySelector('.mn-head-search')?.classList.toggle('on', ui.search.open);
         root.querySelector('.mn-main').innerHTML = content;
         root.querySelector('.mn-main').scrollTop = top;
         root.querySelector('.mn-tabs').innerHTML = TABS.map(t => `<button class="mn-tab${t.id === page ? ' active' : ''}" data-action="tab" data-page="${t.id}" aria-current="${t.id === page}"><span class="mn-tab-ico">${t.icon}</span><span class="mn-tab-label">${t.label}</span><span class="mn-tab-dot"></span></button>`).join('');
@@ -614,7 +722,38 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         const id = el?.dataset?.id;
         switch (action) {
             case 'close': close(); return;
-            case 'tab': page = el.dataset.page; ui.editingCap = null; ui.editingMem = false; ui.editingFacts = false; ui.confirmDel = null; render(); return;
+            case 'jump': {
+                const index = Number(el.dataset.floor);
+                const sv = ui.search;
+                let find;
+                if (el.dataset.from === 'search' && sv.results) {
+                    const sn = el.dataset.sn != null ? Number(el.dataset.sn) : null;
+                    const hit = sn != null ? sv.results.find(x => x.index === index)?.snippets[sn] : null;
+                    if (hit) find = [hit.core, hit.word]; // 先找摘录的核心部分,再退到只找命中词
+                    sv.last = { floor: index, sn };          // 从原文回来一眼知道看到哪了
+                }
+                const r = await jumpToFloor(c, index, { find, onStart: close });
+                if (r.ok || r.reason === 'busy') return;
+                if (!isOpen()) open(); // 指令执行失败时面板已经收起:重新打开再提示
+                toast(r.reason === 'missing' ? `第 ${index + 1} 楼已不存在(当前共 ${r.total} 楼)` : '这个版本的酒馆不支持跳转楼层');
+                return;
+            }
+            case 'search-open': {
+                const sv = ui.search;
+                if (sv.open || !c.chatMetadata) return;
+                sv.open = true; sv.backTop = body.scrollTop; pendingTop = 0;
+                ui.editingCap = null; ui.editingMem = false; ui.editingFacts = false; ui.confirmDel = null;
+                render();
+                if (!sv.results && !sv.busy) root.querySelector('input[data-search="q"]')?.focus(); // 还没有结果:直接可以打字
+                return;
+            }
+            case 'search-close': ui.search.open = false; pendingTop = ui.search.backTop; render(); return;
+            case 'search-order': ui.search.desc = !ui.search.desc; render(); return; // 只把现有结果倒过来,不重新搜
+            case 'search-all': ui.search.all = true; render(); return;
+            case 'search-snips': ui.search.cards.add(Number(el.dataset.floor)); render(); return;
+            case 'tab':
+                if (ui.search.open) { ui.search.open = false; pendingTop = el.dataset.page === page ? ui.search.backTop : 0; } // 点页签也等于关掉搜索视图
+                page = el.dataset.page; ui.editingCap = null; ui.editingMem = false; ui.editingFacts = false; ui.confirmDel = null; render(); return;
             case 'toggle-auto': s.autoRecord = !s.autoRecord; saveSettings(c); if (s.autoRecord) kick(c, 0); render(); return;
             case 'backfill': {
                 render(); const r = await startBackfill(c); if (r?.skipped) toast('有任务正在进行'); render(); return;
@@ -838,13 +977,24 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         body = root.querySelector('.mn-main');
         root.addEventListener('click', onClick);
         root.addEventListener('change', onChange);
-        root.addEventListener('input', (e) => { if (e.target?.dataset?.edit === 'facts') ui.factsDraft = e.target.value; }); // 重绘时编辑中的内容不丢
+        root.addEventListener('input', (e) => {
+            if (e.target?.dataset?.edit === 'facts') ui.factsDraft = e.target.value; // 重绘时编辑中的内容不丢
+            if (e.target?.dataset?.search === 'q') ui.search.q = e.target.value;
+        });
+        root.addEventListener('submit', (e) => { // 搜索框:回车和点搜索按钮都走这里
+            if (e.target?.dataset?.form !== 'search') return;
+            e.preventDefault();
+            runSearch().catch(err => console.warn('[Mnemosyne] 搜索失败', err));
+        });
     }
 
     function isOpen() { return !!host && host.style.display !== 'none'; }
     function open(p) {
         if (!host) mount();
-        if (p) page = p;
+        const wasOpen = isOpen();
+        if (p) { page = p; ui.search.open = false; }
+        else if (!wasOpen && closedTop !== null) pendingTop = closedTop; // 收起再打开:回到原来的滚动位置(搜索结果看到哪了还在哪)
+        closedTop = null;
         host.style.display = 'block';
         unsub = unsub || subscribe(scheduleRender);
         try {
@@ -855,6 +1005,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
     }
     function close() {
         if (!host) return;
+        if (isOpen()) closedTop = body.scrollTop;
         host.style.display = 'none';
         unsub?.(); unsub = null;
         try { mql?.removeEventListener?.('change', scheduleRender); } catch { /* ignore */ }
@@ -863,7 +1014,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         ui.editingCap = null; ui.editingMem = false; ui.editingFacts = false; ui.confirmDel = null;
     }
     function toggle() { isOpen() ? close() : open(); }
-    function goto(p) { page = p; if (isOpen()) render(); }
+    function goto(p) { page = p; ui.search.open = false; if (isOpen()) render(); }
 
-    return { open, close, toggle, isOpen, goto, refresh: scheduleRender, renderNow: render };
+    return { open, close, toggle, isOpen, goto, resetChat, refresh: scheduleRender, renderNow: render };
 }

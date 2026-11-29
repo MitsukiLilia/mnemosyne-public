@@ -1,4 +1,4 @@
-/* light DOM 部分:魔杖菜单项与悬浮球。面板的全部样式在 ui/panel.css(Shadow DOM 内)。 */
+/* light DOM 部分:魔杖菜单项、悬浮球、跳转时的加载提示、「回到最新」按钮。面板的全部样式在 ui/panel.css(Shadow DOM 内)。 */
 #mnemosyne-menu-item { display: flex; align-items: center; gap: 8px; }
 #mnemosyne-menu-item svg { width: 16px; height: 16px; flex-shrink: 0; }
 
@@ -23,3 +23,21 @@
 @media (prefers-color-scheme: dark) {
     #mnemosyne-fab:not([data-theme="day"]).mn-alert::after { background: #F29AAE; border-color: #0E0B0D; }
 }
+
+/* 跳转楼层:加载提示和「回到最新」。都挂在 body 上,纯色,和悬浮球球身同一套配色(蓝底白字,日夜两套主题、深浅两种酒馆底色下都看得清)。 */
+#mnemosyne-jump-tip {
+    position: fixed; left: 50%; top: 64px; transform: translateX(-50%); z-index: 4991;
+    max-width: 84vw; padding: 8px 16px; border-radius: 999px;
+    background: #4F76AD; color: #FFFFFF; font-size: 14px; line-height: 1.4; white-space: nowrap;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, .28); pointer-events: none;
+}
+#mnemosyne-latest {
+    position: fixed; left: calc(100vw - 88px); top: calc(100dvh - 130px); z-index: 4989; /* 不用 right / bottom:见 core/jump.js 里的说明 */
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px; box-sizing: border-box;
+    width: 76px; height: 40px; padding: 0; margin: 0; border: 0; border-radius: 999px;
+    background: #4F76AD; color: #FFFFFF; font-size: 14px; line-height: 1; letter-spacing: .08em;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, .28);
+    cursor: pointer; user-select: none; opacity: .94; -webkit-tap-highlight-color: transparent;
+}
+#mnemosyne-latest:active { opacity: 1; }
+#mnemosyne-latest svg { width: 18px; height: 18px; flex-shrink: 0; pointer-events: none; }

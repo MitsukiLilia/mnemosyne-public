@@ -21,6 +21,9 @@ export const ICON_WARN = S('<path d="M12 4 3 19.5h18L12 4Z"/><path d="M12 10v4.5
 export const ICON_CHECK = S('<path d="M4.5 12.5l5 5L19.5 6.5"/>', 'stroke-width="2"');
 export const ICON_RETIRE = S('<circle cx="12" cy="12" r="8"/><path d="M8.5 12h7"/>');
 export const ICON_PIN = S('<path d="M9 3.5h6l-.8 5.2 3 3.3H6.8l3-3.3L9 3.5Z"/><path d="M12 12v8"/>');
+export const ICON_SEARCH = S('<circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/>');
+export const ICON_LATEST = S('<path d="M12 4v11"/><path d="m6.5 10 5.5 5.5L17.5 10"/><path d="M6 20h12"/>');
+export const ICON_SWAP = S('<path d="M8 5v14"/><path d="m4.5 15.5 3.5 3.5 3.5-3.5"/><path d="M16 19V5"/><path d="m12.5 8.5 3.5-3.5 3.5 3.5"/>');
 export const ICON_FOLD = S('<path d="M5 8l7 4 7-4"/><path d="M5 13l7 4 7-4"/><path d="M12 3v5"/>');
 
 // 装饰件(占位线稿,后续会换成烧制素材;class 名是换素材的挂点)

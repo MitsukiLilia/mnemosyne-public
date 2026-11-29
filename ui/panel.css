@@ -20,6 +20,7 @@
     --input-bg: #FFFFFF; --placeholder: #6F7B92; --track: #FFFFFF; --switch-off: #B9C6D8;
     --danger: #A24B5A; --bow-fill: #EAF1FA; --backdrop: rgba(62, 74, 99, .42);
     --stat-bg: #FBF8F2; --tab-bg: #FBF8F2;
+    --chip: #FBF8F2; --mark: #F3E2B3; --mark-text: #3E4A63;
 }
 .mn-root[data-theme="night"] {
     --bg: #0E0B0D; --paper: #0E0B0D; --card: #0E0B0D; --card-alt: #1D1619;
@@ -28,6 +29,7 @@
     --input-bg: #1D1619; --placeholder: #A28D96; --track: #2A2226; --switch-off: #4A3E43;
     --danger: #F29AAE; --bow-fill: #F2B6C6; --backdrop: rgba(0, 0, 0, .66);
     --stat-bg: #0E0B0D; --tab-bg: #0E0B0D;
+    --chip: #1D1619; --mark: #F2B6C6; --mark-text: #2A1219;
 }
 
 .mn-root *, .mn-root *::before, .mn-root *::after { box-sizing: border-box; }
@@ -56,6 +58,8 @@
     color: var(--text2); display: flex; align-items: center; justify-content: center; border-radius: 12px;
 }
 .mn-icon-btn svg { width: 22px; height: 22px; }
+.mn-head-search { right: 40px; } /* 关闭按钮左边;四个页签下都在 */
+.mn-head-search.on { color: var(--accent-strong); }
 .mn-head-orn { position: relative; height: 22px; display: flex; justify-content: center; align-items: center; }
 .mn-flourish { width: min(260px, 70%); height: 14px; fill: none; stroke: var(--accent); stroke-width: 1.2; stroke-linecap: round; }
 .mn-bow-wrap { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); }
@@ -273,7 +277,13 @@
 .mn-cap-head { width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 2px; border: 0; background: transparent; text-align: left; min-height: 56px; }
 .mn-cap-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0; }
 .mn-cap-title { font-size: 16.5px; font-weight: 600; color: var(--title); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mn-cap-meta { font-size: 12.5px; color: var(--text2); }
+/* 第二行(楼层范围 · token · 时间)放在标题按钮外面、叠在它下半截上:楼号是可点的按钮,按钮里不能再套按钮。
+   这一行其余部分不接点击,点上去仍然是展开/收起。 */
+.mn-cap { position: relative; }
+.mn-cap-meta-slot { display: block; height: 22px; }
+.mn-cap-meta { position: absolute; left: 2px; right: 34px; top: 34px; height: 22px; display: flex; align-items: center; font-size: 12.5px; color: var(--text2); white-space: nowrap; overflow: hidden; pointer-events: none; }
+.mn-cap-meta .mn-floor { pointer-events: auto; flex: none; margin-left: 0; }
+.mn-cap-meta > span { overflow: hidden; text-overflow: ellipsis; }
 .mn-chev { flex: none; color: var(--accent-strong); }
 .mn-chev svg { width: 18px; height: 18px; }
 .mn-chev.down { transform: rotate(90deg); }
@@ -414,3 +424,43 @@
 .mn-root[data-theme="night"] .mn-sec .mn-sec-sub { text-align: left; }
 .mn-root[data-theme="night"] { color-scheme: dark; }
 .mn-root[data-theme="day"] { color-scheme: light; }
+
+/* ── 可点的楼号:带一点内边距的小块,看得出能点但不抢眼;点击范围比看到的大一圈 ── */
+.mn-floor {
+    position: relative; display: inline-block; vertical-align: baseline;
+    border: 1px solid var(--line-soft); border-radius: 7px; background: var(--chip); color: var(--accent-strong);
+    font-size: inherit; line-height: 1.4; padding: 0 6px; margin: 0 2px; white-space: nowrap; text-indent: 0; letter-spacing: 0; font-weight: inherit;
+}
+.mn-root[data-theme="night"] .mn-floor { border-color: var(--line-soft); }
+.mn-floor::after { content: ""; position: absolute; top: -9px; bottom: -9px; left: -4px; right: -4px; }
+.mn-floor:active { border-color: var(--accent-strong); }
+.mn-note-err .mn-floor { color: var(--accent-strong); }
+.mn-tl-no .mn-floor, .mn-chap-no .mn-floor { margin-left: 0; }
+
+/* ── 聊天搜索 ── */
+.mn-sr-bar { display: flex; align-items: center; gap: 4px; margin: 0 0 10px; }
+.mn-sr-form { flex: 1; min-width: 0; display: flex; gap: 6px; margin: 0; }
+.mn-sr-form .mn-input { flex: 1; min-width: 0; min-height: 44px; -webkit-appearance: none; appearance: none; }
+.mn-sr-go { flex: none; width: 44px; height: 44px; border: 0; border-radius: 12px; background: var(--btn-sm); color: var(--on-btn); display: flex; align-items: center; justify-content: center; }
+.mn-sr-go svg { width: 20px; height: 20px; }
+.mn-sr-x { width: 44px; height: 44px; margin-right: -8px; }
+.mn-sr-state { margin: 22px 0; text-align: center; font-size: 14px; color: var(--text2); }
+.mn-sr-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 2px; }
+.mn-sr-count { font-size: 14px; color: var(--text2); }
+.mn-sr-order { padding: 0; min-height: 40px; font-size: 13.5px; }
+.mn-sr-card { border-bottom: 1px solid var(--line-soft); border-left: 2px solid transparent; padding: 2px 0 8px 8px; margin-left: -10px; }
+.mn-sr-card.last { border-left-color: var(--accent-strong); } /* 刚点过的那一张 */
+.mn-sr-top { width: 100%; display: flex; align-items: baseline; gap: 8px; min-height: 40px; padding: 8px 0 2px; border: 0; background: transparent; text-align: left; }
+.mn-sr-no { flex: none; font-size: 15.5px; font-weight: 600; color: var(--title); }
+.mn-sr-who { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--text2); }
+.mn-sr-hid { flex: none; font-size: 11.5px; line-height: 1.5; color: var(--text2); border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; }
+.mn-sr-snip { display: block; width: 100%; border: 0; border-radius: 8px; background: var(--chip); color: var(--text); text-align: left; font-family: var(--sans); font-size: 14px; line-height: 1.6; padding: 7px 10px; margin: 4px 0 0; overflow-wrap: anywhere; }
+:where(.mn-root) .mn-sr-snip { font-family: var(--sans); }
+.mn-sr-snip.last { box-shadow: inset 0 0 0 1px var(--line); }
+.mn-sr-snip mark { background: var(--mark); color: var(--mark-text); border-radius: 3px; padding: 0 1px; }
+.mn-sr-more { margin-top: 4px; }
+.mn-sr-notes { margin: 18px 0; font-size: 14.5px; color: var(--text); }
+.mn-sr-notes p { margin: 0 0 8px; }
+.mn-sr-note-list { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 6px; font-size: 14px; }
+.mn-sr-note-list .mn-floor { padding: 2px 9px; }
+.mn-sr-note-list > span { color: var(--text2); }
