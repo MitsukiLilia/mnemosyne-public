@@ -962,7 +962,8 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         shadow = host.attachShadow({ mode: 'open' });
         const link = document.createElement('link');
         link.rel = 'stylesheet';
-        link.href = CSS_URL;
+        // 带上版本号:不带的话浏览器会一直用缓存里旧版的样式表,更新后新加的界面元素没有样式(v0.7.0 的搜索按钮就这样叠在关闭按钮底下看不见)
+        link.href = `${CSS_URL}?v=${encodeURIComponent(globalThis.__MNEMO_VERSION || '')}`;
         shadow.appendChild(link);
         root = document.createElement('div');
         root.className = 'mn-root';

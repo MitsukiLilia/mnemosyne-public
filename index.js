@@ -17,7 +17,7 @@ import { resetJump } from './core/jump.js';
 import { ICON_MENU } from './ui/icons.js';
 
 // 自报家门:排查「更新了却在跑旧码」时,控制台比对版本号即知真伪。
-export const MNEMO_VERSION = '0.7.0';
+export const MNEMO_VERSION = '0.7.1';
 globalThis.__MNEMO_VERSION = MNEMO_VERSION;
 console.info(`[Mnemosyne] v${MNEMO_VERSION} 已加载`);
 
@@ -181,6 +181,14 @@ function onSettingsChanged() {
 }
 
 function main() {
+    // 酒馆加载扩展的 style.css 时不带版本号,浏览器会一直用缓存里的旧版:更新后新加的东西(「最新」按钮、加载提示)没有样式。
+    // 自己再挂一份带版本号的,规则相同,后挂的生效。
+    try {
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = `${new URL('./style.css', import.meta.url).href}?v=${MNEMO_VERSION}`;
+        document.head.appendChild(link);
+    } catch { /* 挂不上就用酒馆加载的那份 */ }
     panel = createPanel({ getCtx, onSettingsChanged });
     subscribe(syncFabAlert);
     const ctx = getCtx();
