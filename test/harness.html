@@ -3287,7 +3287,7 @@ T('T60 聊天搜索:多词、大小写、净化、隐藏楼、摘录、缓存', 
     pushFloor(true, 3, `怀表响了一声,她又看了一眼怀表。${far}过了很久,乙才想起那只怀表的来历,于是把它收进了抽屉里再也没有拿出来。${far}结尾`); // 4
     pushFloor(false, 3, '被隐藏的一楼也提到了车站。');                                                    // 5
     chat[5].is_system = true;
-    const go = (q) => searchMod.searchChat(ctxNow(), q, S({}).excludeTags);
+    const go = (q) => searchMod.searchChat(ctxNow(), q);
     const floors = (r) => r.results.map(x => x.index).join();
     eq('T60.1 拆词:半角、全角空格都拆,转小写、去重', searchMod.parseQuery(' 车站　伞  UMBRELLA 伞 ').join('|'), '车站|伞|umbrella');
     let r = await go('车站 伞');
@@ -3297,8 +3297,8 @@ T('T60 聊天搜索:多词、大小写、净化、隐藏楼、摘录、缓存', 
     const c0 = searchMod.searchStats.cleaned;
     r = await go('  　 ');
     check('T60.5 空查询不搜', r.total === 0 && r.results.length === 0 && searchMod.searchStats.cleaned === c0 && searchMod.parseQuery('').length === 0);
-    eq('T60.6 思维链里的词搜不到', (await go('暗号')).total, 0);
-    eq('T60.7 被剔除标签里的词搜不到', (await go('密钥')).total, 0);
+    eq('T60.6 搜的是全部原文:写在思维链标签里的词也搜得到', floors(await go('暗号')), '1');
+    eq('T60.7 写札记时剔除的标签(状态栏)里的词也搜得到', floors(await go('密钥')), '2');
     check('T60.8 HTML 属性里的词搜不到,标签里的正文搜得到', (await go('highlightword')).total === 0 && (await go('属性词')).total === 0 && floors(await go('可见词')) === '3');
     r = await go('车站');
     const hid = r.results.find(x => x.index === 5);
