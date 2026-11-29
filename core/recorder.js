@@ -16,7 +16,10 @@ import { getSettings } from './settings.js';
 import { generateJson, llmOptsFrom } from './llm.js';
 import { cleanMessageText, ensureRegexEngine } from './purify.js';
 import { capsulePrompt } from './prompts.js';
-import { keysOf, normalizeKeys, normalizePoints, normalizeShifts, normalizeNow } from './memory.js';
+import {
+    factsOf, keysOf, normalizeCalls, normalizeConflicts, normalizeDate, normalizeKeys, normalizeLooks, normalizeNow, normalizePoints, normalizeShifts,
+} from './memory.js';
+import { contextBlocks, dropAlertsOf, makeAlerts, pushAlerts } from './facts.js';
 import { extractRound, normalizeSource, sourceOf } from './extract.js';
 import { clueBlock, prescanClues } from './prescan.js';
 import { status, emitChange, setError, setFoldError } from './bus.js';
@@ -186,7 +189,7 @@ function buildBatchText(ctx, rounds, excludeTags) {
 
 export { normalizePoints };
 
-/** 模型输出 → 规范化的 [{a,b,title,text,points,shifts,now,keys}](轮号 1 起,闭区间,互不重叠,按轮号排序)。 */
+/** 模型输出 → 规范化的 [{a,b,title,text,date,dateSaid,points,shifts,now,looks,calls,keys}](轮号 1 起,闭区间,互不重叠,按轮号排序)。 */
 export function normalizeCapsules(parsed, n, maxPoints = 5) {
     const list = Array.isArray(parsed?.capsules) ? parsed.capsules : (Array.isArray(parsed) ? parsed : []);
     const used = new Set();
@@ -204,7 +207,11 @@ export function normalizeCapsules(parsed, n, maxPoints = 5) {
         const text = String(it?.text ?? '').trim();
         if (!text) return;
         for (let k = a; k <= b; k++) used.add(k);
-        out.push({ a, b, title: String(it?.title ?? '').trim(), text, points: normalizePoints(it?.points, maxPoints), shifts: normalizeShifts(it?.shifts), now: normalizeNow(it?.now), keys: normalizeKeys(it?.keys) });
+        out.push({
+            a, b, title: String(it?.title ?? '').trim(), text, date: normalizeDate(it?.date), dateSaid: normalizeDate(it?.dateSaid),
+            points: normalizePoints(it?.points, maxPoints), shifts: normalizeShifts(it?.shifts), now: normalizeNow(it?.now),
+            looks: normalizeLooks(it?.looks), calls: normalizeCalls(it?.calls), keys: normalizeKeys(it?.keys),
+        });
     });
     out.sort((x, y) => x.a - y.a);
     return out;
@@ -327,13 +334,15 @@ async function recordBatch(ctx, rounds) {
     await ensureRegexEngine();
     const tA = performance.now();
     const batchText = buildBatchText(ctx, rounds, settings.excludeTags);
-    const user = batchText + clueBlock(batchText);
+    // 参照材料放在最前面:用户的事实、上一段记录结束时的日期与现场、与这一批有关的已记下的固定信息
+    const user = contextBlocks(ctx, peekData(ctx), batchText, rounds[0].fi) + batchText + clueBlock(batchText);
     const tB = performance.now();
     const maxPoints = maxPointsOf(settings);
-    const parsed = await generateJson(ctx, capsulePrompt(maxPoints), user, llmOptsFrom(ctx, settings));
+    const parsed = await generateJson(ctx, capsulePrompt(maxPoints), user, { ...llmOptsFrom(ctx, settings), alias: 'capsule' });
     const tC = performance.now();
     const items = normalizeCapsules(parsed, rounds.length, maxPoints);
     if (!items.length) throw new Error('模型没有返回可用的记录');
+    const conflicts = normalizeConflicts(parsed?.conflicts, rounds.length);
 
     // 先把所有异步的事做完(token 计数),之后的提交全在同一个 tick 内,保存只会排一次
     const tokens = [];
@@ -352,6 +361,7 @@ async function recordBatch(ctx, rounds) {
     const data = ensureData(ctx);
     const limit = reserveBoundary(ctx, settings.reserve);
     let added = 0;
+    const made = [];
     items.forEach((it, k) => {
         const fi = rounds[it.a - 1].fi, ti = rounds[it.b - 1].ti;
         for (let r = it.a - 1; r <= it.b - 1; r++) for (const i of rounds[r].idxs) assignFloorId(ctx, i);
@@ -363,12 +373,17 @@ async function recordBatch(ctx, rounds) {
         cap.points = stampPoints(cap, it.points);
         if (it.shifts.length) cap.shifts = it.shifts;
         if (it.now) cap.now = it.now;
+        if (it.date) cap.date = it.date;                 // 故事内日期:没有就不存
+        if (it.looks.length) cap.looks = it.looks;       // 固定外貌、称呼:折叠时汇进人物块
+        if (it.calls.length) cap.calls = it.calls;
         if (it.keys.length) cap.keys = it.keys; // 召回关键词:没有就不存(索引会用 points 的 key 兜底)
+        made.push(cap);
         insertCapsule(ctx, data, cap);
         hideRange(ctx, fi, ti, limit);
         status.backfill.coveredTo = Math.max(status.backfill.coveredTo, ti);
         added++;
     });
+    pushAlerts(data, makeAlerts(ctx, data, { rounds, items, caps: made, conflicts })); // 不一致提醒与札记同一个 tick 落库
     scheduleSave(ctx);
     refreshInject(ctx);
     emitChange();
@@ -663,7 +678,8 @@ export async function rewriteCapsule(ctx, capId) {
                 cap.points = stampPoints(cap, normalizePoints(exs.flatMap(e => e.points), maxPoints));
                 const pk = normalizeKeys(cap.points.flatMap(p => keysOf(p)));
                 if (pk.length) cap.keys = pk; else delete cap.keys;
-                delete cap.shifts; delete cap.now;
+                delete cap.shifts; delete cap.now; delete cap.date; delete cap.looks; delete cap.calls; // 提取模式没有这些字段
+                dropAlertsOf(data, cap.id);
                 const clues = rounds.flatMap(r => roundClues(ctx, r, settings.excludeTags)).slice(0, 6);
                 if (clues.length) cap.clues = clues; else delete cap.clues;
                 scheduleSave(ctx);
@@ -671,9 +687,11 @@ export async function rewriteCapsule(ctx, capId) {
                 return { ok: true };
             }
         }
-        const parsed = await generateJson(ctx, capsulePrompt(maxPoints), batchText + clueBlock(batchText), llmOptsFrom(ctx, settings));
+        const user = contextBlocks(ctx, data, batchText, rounds[0].fi) + batchText + clueBlock(batchText); // 取的是它前面那则札记,不是数组最后一则
+        const parsed = await generateJson(ctx, capsulePrompt(maxPoints), user, { ...llmOptsFrom(ctx, settings), alias: 'capsule' });
         const items = normalizeCapsules(parsed, rounds.length, maxPoints);
         if (!items.length) throw new Error('模型没有返回可用的记录');
+        const conflicts = normalizeConflicts(parsed?.conflicts, rounds.length);
         const text = items.map(i => i.text).join('');
         const title = items[0].title;
         const tokens = await countTokens(ctx, title ? `${title}:${text}` : text);
@@ -684,11 +702,20 @@ export async function rewriteCapsule(ctx, capId) {
         if (shifts.length) cap.shifts = shifts; else delete cap.shifts;
         const now = items[items.length - 1].now;
         if (now) cap.now = now; else delete cap.now;
+        const date = items[items.length - 1].date;
+        if (date) cap.date = date; else delete cap.date;
+        const looks = normalizeLooks(items.flatMap(i => i.looks));
+        if (looks.length) cap.looks = looks; else delete cap.looks;
+        const calls = normalizeCalls(items.flatMap(i => i.calls));
+        if (calls.length) cap.calls = calls; else delete cap.calls;
+        dropAlertsOf(data, cap.id); // 旧的提醒作废,按这次重写的结果重新生成
+        pushAlerts(data, makeAlerts(ctx, data, { rounds, items, caps: items.map(() => cap), conflicts }));
         const keys = normalizeKeys(items.flatMap(i => i.keys));
         if (keys.length) cap.keys = keys; else delete cap.keys;
         delete cap.clues;
         scheduleSave(ctx);
         refreshInject(ctx);
+        emitChange();
         return { ok: true };
     });
 }
@@ -705,7 +732,7 @@ export function setSource(ctx, patch) {
 
 /**
  * 清除本聊天的全部记忆数据:先放出我们藏的楼,再删掉札记/长期记忆/锚点/版本链/补建进度。
- * 只保留「摘要来源」这项聊天设置。任务进行中拒绝。返回 { ok, unhidden } 或 { skipped }。
+ * 只保留用户手写的东西:「摘要来源」这项聊天设置和「不会变的事实」。任务进行中拒绝。返回 { ok, unhidden } 或 { skipped }。
  */
 export function clearChatData(ctx) {
     if (busy) return { skipped: 'busy' };
@@ -713,7 +740,8 @@ export function clearChatData(ctx) {
     if (!meta?.[MNEMO_KEY]) return { ok: true, unhidden: 0 };
     const unhidden = restoreAll(ctx);
     const src = meta[MNEMO_KEY]?.source;
-    if (src) meta[MNEMO_KEY] = Object.assign(newData(), { source: src });
+    const facts = factsOf(meta[MNEMO_KEY]); // 用户手写的,不能跟着清掉(常常是为了重新补建才清除数据)
+    if (src || facts.length) meta[MNEMO_KEY] = Object.assign(newData(), src ? { source: src } : {}, facts.length ? { facts } : {}); // 提醒随札记一起清空
     else delete meta[MNEMO_KEY];
     resetRuntime(ctx);
     resetRecorderRuntime();

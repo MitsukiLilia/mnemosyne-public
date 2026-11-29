@@ -105,7 +105,8 @@ const fx = { batchFail: false, mergeFail: false, polishFail: false, garbage: fal
     seq: 0, pointsFn: null, resolveFn: null, draft: null, polishFn: null, lastBatch: '', lastMerge: '', lastSystem: '', lastPolish: '',
     shiftsFn: null, nowFn: null, mergeExtra: null, keysFn: null,
     chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '',
-    maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null };
+    maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null,
+    capsExtra: null, conflictsFn: null, systems: [], prompts: [] }; // v0.6.0:capsExtra(grp) 给每则札记补字段(date/looks/calls……),conflictsFn(rounds) 给顶层 conflicts
 // v0.5.8:当前预设名(记录语言跟预设走)、toastr.warning 记录
 const world = { presetName: '' };
 const toasts = [];
@@ -116,6 +117,7 @@ function extraOf(grp) {
     if (fx.shiftsFn) o.shifts = fx.shiftsFn(grp);
     if (fx.nowFn) o.now = fx.nowFn(grp);
     if (fx.keysFn) o.keys = fx.keysFn(grp);
+    if (fx.capsExtra) Object.assign(o, fx.capsExtra(grp));
     return o;
 }
 function fakePoints(grp) {
@@ -129,6 +131,7 @@ async function generateRaw({ prompt, systemPrompt, responseLength }) {
     try {
         if (fx.delay) await new Promise(r => setTimeout(r, fx.delay));
         fx.maxSeen.push(responseLength);
+        fx.systems.push(systemPrompt); fx.prompts.push(prompt);
         if (fx.reject400Above != null && responseLength > fx.reject400Above) throw { error: { message: 'Bad Request' } }; // 模型不接受这么大的输出上限
         if (systemPrompt.includes('剧情记录员')) {
             fx.calls.batch++;
@@ -151,7 +154,7 @@ async function generateRaw({ prompt, systemPrompt, responseLength }) {
             } else {
                 for (const r of rounds) caps.push({ rounds: [r.n], title: `记录${r.n}`, text: `第${r.n}轮:` + r.body.replace(/\s+/g, ' ').slice(0, 40), points: fakePoints([r]), ...extraOf([r]) });
             }
-            return 'okay,下面是结果:\n```json\n' + JSON.stringify({ capsules: caps }) + '\n```';
+            return 'okay,下面是结果:\n```json\n' + JSON.stringify({ capsules: caps, ...(fx.conflictsFn ? { conflicts: fx.conflictsFn(rounds) } : {}) }) + '\n```';
         }
         if (systemPrompt.includes('剧情记忆整理员')) {
             fx.calls.merge++;
@@ -255,7 +258,7 @@ async function resetWorld(opts = {}) {
     Object.assign(fx, { blockAll: false, blockFloor: null, emptyOnce: 0, batchFail: false, mergeFail: false, polishFail: false, garbage: false, mergePairs: false, onBatch: null, delay: 0,
         pointsFn: null, resolveFn: null, draft: null, polishFn: null, lastBatch: '', lastMerge: '', lastPolish: '', shiftsFn: null, nowFn: null, mergeExtra: null, keysFn: null,
         chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '',
-        maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null });
+        maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null, capsExtra: null, conflictsFn: null, systems: [], prompts: [] });
     fx.calls = { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0 }; fx.seen = new Map(); fx.llmMs = 0;
     world.presetName = ''; toasts.length = 0; llmMod.outputFallback.from = null;
     S({ foldThreshold: 1e9, autoRecord: true, ...opts }); // 插件默认关自动记录(装上不擅自花 token);断言按「已开启」写,这里显式打开
@@ -710,7 +713,7 @@ T('T10 札记解析 points:容错', async () => {
     ] }] }, 1, 5)[0];
     eq('T10.1 合法点保留、非法类别/空/垃圾/重复丢弃', good.points.map(p => p.k).join(), '物品,台词,数字');
     eq('T10.2 台词空白规整', good.points[1].t, '逐字 台词');
-    check('T10.3 t 截到 120,key 截到 40', good.points[2].t.length === 120 && good.points[2].key.length === 40);
+    check('T10.3 t 截到 120,key 截到 60(v0.6.0 由 40 放宽)', good.points[2].t.length === 120 && good.points[2].key.length === 60);
     check('T10.4 缺 key 给空串', good.points[1].key === '');
     const bad = [undefined, 'abc', {}, 42, [1, 2]].map(pts => n({ capsules: [{ rounds: [1], title: 't', text: 'x', points: pts }] }, 1, 5));
     check('T10.5 points 缺失/格式不对:札记仍在,points 为空数组', bad.every(r => r.length === 1 && Array.isArray(r[0].points) && r[0].points.length === 0));
@@ -1609,8 +1612,8 @@ T('T31 物品档案:来历 d / 别名 / 现状 itemNow / 合并 / 注入', async
     eq('T31.1b d 截到 120', np[1].d.length, 120);
     check('T31.1c 非物品的 d 丢掉、空 d 当没有', !('d' in np[2]) && !('d' in np[3]), JSON.stringify(np));
     // 2. keysOf 与别名命中
-    check('T31.2a keysOf 拆分/去空/去重/最多 3 个', memMod.keysOf('怀表/表').join() === '怀表,表' && memMod.keysOf(' 甲 / /甲/乙/丙/丁').join() === '甲,乙,丙' && memMod.keysOf('').length === 0);
-    eq('T31.2b normalizePoints 的 key 最多 3 个别名', memMod.normalizePoints([{ k: '物品', t: 'x', key: 'a/b/c/d' }])[0].key, 'a/b/c');
+    check('T31.2a keysOf 拆分/去空/去重/最多 4 个(v0.6.0 由 3 放宽)', memMod.keysOf('怀表/表').join() === '怀表,表' && memMod.keysOf(' 甲 / /甲/乙/丙/丁/戊').join() === '甲,乙,丙,丁' && memMod.keysOf('').length === 0);
+    eq('T31.2b normalizePoints 的 key 最多 4 个别名', memMod.normalizePoints([{ k: '物品', t: 'x', key: 'a/b/c/d/e' }])[0].key, 'a/b/c/d');
     {
         const caps = [{ id: 'k1', folded: true, toId: 'z', points: [{ id: 'k1:0', k: '物品', t: '银色怀表', key: '怀表/表', at: 'z' }, { id: 'k1:1', k: '物品', t: '一把钥匙', key: '钥匙', at: 'z' }] }];
         const dd = { capsules: caps, memory: { sections: {}, retired: {}, itemNow: {} } };
@@ -1752,7 +1755,7 @@ T('T31 物品档案:来历 d / 别名 / 现状 itemNow / 合并 / 注入', async
         check('T31.11c 符合线索的 d 保留;不符的丢 d、点本身保留', r.length === 2 && !!r[0].d && r[1].t === '钥匙' && !('d' in r[1]), JSON.stringify(r));
     }
     check('T31.12b 折叠提示词:物品撤下规则改写', (await import('../core/prompts.js')).PROMPT_FOLD_MERGE.includes('送出、易手、丢失、损毁都不撤'));
-    check('T31.11d 提示词:补点那段限定 d 取自线索', (await import('../core/prompts.js')).PROMPT_FOLD_MERGE.includes('物品的 d 只能取自该记录的线索'));
+    check('T31.11d 提示词:补点那段限定 d 取自线索', (await import('../core/prompts.js')).PROMPT_FOLD_MERGE.includes('只能取自该记录的线索,线索里没写就不给'));
 });
 
 // ════════ M4:防失忆(前情分篇章 / 关键词召回 / 锚点出处与整理) ════════
@@ -1953,8 +1956,8 @@ T('T33b M4 防失忆:关键词召回', async () => {
     check('T33.8b 折叠、挤出版本链后札记正文仍在(memoryVersions=5 → 再压 6 次)', (() => { for (let i = 0; i < 0; i++); return data().capsules.filter(c => c.folded).every(c => c.text.length > 0); })());
 
     // normalizeKeys / 旧札记兜底
-    const nk = memMod.normalizeKeys([' 甲 ', '甲', '长'.repeat(30), '', null, 'b', 'c', 'd', 'e', 'f', 'g']);
-    check('T33.9a normalizeKeys:去空/去重/每个最长 20/最多 6 个', nk.length === 6 && nk[0] === '甲' && nk[1].length === 20 && nk.join() === ['甲', '长'.repeat(20), 'b', 'c', 'd', 'e'].join(), JSON.stringify(nk));
+    const nk = memMod.normalizeKeys([' 甲 ', '甲', '长'.repeat(30), '', null, 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']);
+    check('T33.9a normalizeKeys:去空/去重/每个最长 20/最多 9 个(v0.6.0 由 6 放宽)', nk.length === 9 && nk[0] === '甲' && nk[1].length === 20 && nk.join() === ['甲', '长'.repeat(20), 'b', 'c', 'd', 'e', 'f', 'g', 'h'].join(), JSON.stringify(nk));
     eq('T33.9b normalizeKeys 也收「、/」分隔的字符串', memMod.normalizeKeys('怀表/车站、旅店').join(), '怀表,车站,旅店');
     const parsed = recorder.normalizeCapsules({ capsules: [{ rounds: [1], title: 't', text: 'x', keys: ['怀表', '怀表', '车站'] }] }, 1, 5);
     eq('T33.9c 札记解析带 keys', parsed[0].keys.join(), '怀表,车站');
@@ -2569,6 +2572,670 @@ T('T43 首页:失败条上移、文案、立即折叠按钮', async () => {
     const rows3 = [...sr().querySelectorAll('.mn-notes-fail .mn-note')];
     check('T43.7 点首页的「立即折叠」成功:折叠失败条消失,记录失败条还在', fx.calls.merge === 1 && status.foldError === null && rows3.length === 1 && rows3[0].querySelector('b').textContent === '最近一次记录失败', `merge=${fx.calls.merge} rows=${rows3.length}`);
     busMod.setError(null);
+    api.panel.close();
+});
+
+// ═══ v0.6.0 ═══
+const factsMod = await import('../core/facts.js');
+const sroot = () => document.getElementById('mnemosyne-host').shadowRoot;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const OLD_HEADER = '以下是此前剧情的记忆(长期记忆与近期记录),按时间顺序,仅供参照,不要在回复中复述或提及这份记忆本身。';
+const DATE_SENTENCE = '提到「多久以前」时,用当前状态的日期与记录上的日期相减,不要凭印象;楼层数不等于天数,记录上标着同一天的事就是同一天发生的。';
+
+T('T44 不会变的事实:规整、注入位置、不被预算裁掉、清除后保留、三种语言', async () => {
+    const nf = memMod.normalizeFacts;
+    eq('T44.1 规整:去首尾空白、丢空行、去重', nf('  老陈左眼失明 \n\n玩偶是绣的眼睛\n老陈左眼失明\n   ').join('|'), '老陈左眼失明|玩偶是绣的眼睛');
+    eq('T44.2 规整:单条最长 200 字', nf('长'.repeat(300))[0].length, 200);
+    check('T44.3 规整:数组入参也收;非字符串/空忽略;没有字段当空数组', nf(['甲', null, ' ', '乙']).join() === '甲,乙' && memMod.factsOf(undefined).length === 0 && memMod.factsOf({ facts: 'x' }).length === 0);
+    // 只有事实、没有任何记忆数据:也要注入
+    await resetWorld({ reserve: 3 });
+    check('T44.4 前置:聊天没有记忆数据', !data());
+    factsMod.setFacts(ctxNow(), '老陈左眼失明\n那只玩偶的眼睛是绣上去的,不是扣子');
+    check('T44.5 没有记忆数据也能写入', JSON.stringify(data().facts) === JSON.stringify(['老陈左眼失明', '那只玩偶的眼睛是绣上去的,不是扣子']), JSON.stringify(data()));
+    let v = ext.last.value;
+    check('T44.6 只有事实时也注入:标题、说明、逐条', v.includes('<mnemosyne_memory>') && v.includes('## 不会变的事实\n以下各条由用户亲自确认,不随剧情改变。下文的记忆或正文里若有与之不一致的说法,以这里为准。\n- 老陈左眼失明\n- 那只玩偶的眼睛是绣上去的,不是扣子'), v);
+    check('T44.7 统计:parts.facts 有值,总数 = 各部分之和', inject.injectStats.last.parts.facts > 0 && inject.injectStats.last.tokens === Object.values(inject.injectStats.last.parts).reduce((a, b) => a + b, 0), JSON.stringify(inject.injectStats.last));
+    check('T44.7b PART_KEYS 含 facts', inject.PART_KEYS.includes('facts'));
+    // 位置:紧跟 MEMORY_HEADER、在所有分节之前
+    await setupCaps(10); S({ autoRecord: false });
+    await recorder.foldNowExclusive(ctxNow());
+    factsMod.setFacts(ctxNow(), '老陈左眼失明\n故事开始时是星历 300 年,主角 18 岁');
+    v = ext.last.value;
+    const iHead = v.indexOf(promptsMod.MEMORY_HEADER), iFact = v.indexOf('## 不会变的事实'), iPre = v.indexOf('## 前情'), iRec = v.indexOf('## 近期记录');
+    check('T44.8 位置:MEMORY_HEADER → 事实 → 前情 → 近期记录', iHead >= 0 && iFact > iHead && iPre > iFact && (iRec < 0 || iRec > iPre), `${iHead},${iFact},${iPre},${iRec}`);
+    eq('T44.8b MEMORY_HEADER 与事实块之间只隔一个空行', v.slice(iHead + promptsMod.MEMORY_HEADER.length, iFact), '\n\n');
+    // 预算:再紧也不裁
+    const big = Array.from({ length: 40 }, (_, i) => `第${i}条事实,一句比较长的话用来占 token,没有任何具体内容`).join('\n');
+    factsMod.setFacts(ctxNow(), big);
+    S({ injectBudgetRatio: 0.01 });
+    v = inject.refreshInject(ctxNow());
+    check('T44.9 预算极紧时事实一条不少(其他先被裁)', Array.from({ length: 40 }, (_, i) => v.includes(`- 第${i}条事实`)).every(Boolean) && !v.includes('## 近期记录'), v.slice(0, 120));
+    S({ injectBudgetRatio: 0.25 });
+    factsMod.setFacts(ctxNow(), '老陈左眼失明\n故事开始时是星历 300 年,主角 18 岁');
+    // 折叠 / 撤销 / 整理锚点 / 删楼回退:事实原样
+    const snap = JSON.stringify(data().facts);
+    await recorder.foldNowExclusive(ctxNow());
+    check('T44.10 再折叠一次:事实不变', JSON.stringify(data().facts) === snap && fx.calls.merge === 2);
+    fold.undoFold(ctxNow());
+    eq('T44.11 撤销折叠:事实不变', JSON.stringify(data().facts), snap);
+    await recorder.tidyAnchorsExclusive(ctxNow());
+    check('T44.12 整理锚点:事实不变(且整理确实跑了)', JSON.stringify(data().facts) === snap && fx.calls.tidy === 1);
+    await recorder.foldNowExclusive(ctxNow()); await recorder.foldNowExclusive(ctxNow());
+    const gone = data().capsules.filter(c => c.folded)[3];
+    chat.splice(idxOfCap(gone).ti, 1);
+    await eventSource.emit(eventTypes.MESSAGE_DELETED, chat.length);
+    check('T44.13 删楼触发长期记忆回退:事实不变', status.notices.some(n => n.msg.includes('长期记忆已回退')) && JSON.stringify(data().facts) === snap, JSON.stringify(status.notices.map(n => n.msg)));
+    // 清除数据:保留事实,札记清空
+    const r = recorder.clearChatData(ctxNow());
+    const d = ctxNow().chatMetadata.mnemosyne;
+    check('T44.14 清除数据后事实还在,札记/记忆清空', r.ok && d && JSON.stringify(d.facts) === snap && !d.capsules.length && !d.memory, JSON.stringify(d));
+    check('T44.14b 清除后注入里还有事实', ext.last.value.includes('- 老陈左眼失明'), ext.last.value);
+    check('T44.14c 事实清空后再清除数据:不留数据', (() => { factsMod.setFacts(ctxNow(), ''); recorder.clearChatData(ctxNow()); return !ctxNow().chatMetadata.mnemosyne; })());
+    // 三种语言
+    await setupCaps(6); S({ autoRecord: false });
+    factsMod.setFacts(ctxNow(), '老陈左眼失明');
+    S({ recordLang: 'ja' });
+    v = inject.refreshInject(ctxNow());
+    check('T44.15 日语:标题与说明', v.includes('## 変わらない事実\n以下の各項目はユーザー本人が確認したもので、物語が進んでも変わらない。以降の記憶や本文にこれと食い違う記述があれば、ここを優先すること。\n- 老陈左眼失明') && !v.includes('## 不会变的事实'), v.slice(0, 400));
+    S({ recordLang: 'en' });
+    v = inject.refreshInject(ctxNow());
+    check('T44.16 英语:标题与说明', v.includes('## Fixed Facts\nEach item below was confirmed by the user in person and does not change with the story. If the memory or text below says anything that conflicts with it, this takes precedence.\n- 老陈左眼失明') && !v.includes('## 不会变的事实'), v.slice(0, 400));
+    S({ recordLang: 'zh' });
+    // 面板:记录页「事实」分项、清除数据说明
+    api.panel.open('home'); api.panel.renderNow();
+    check('T44.17 首页注入分项里有「事实」', [...sroot().querySelectorAll('.mn-seg-item')].some(e => e.textContent.startsWith('事实')), sroot().querySelector('.mn-seg-legend')?.textContent);
+    api.panel.goto('settings'); api.panel.renderNow();
+    check('T44.18 清除数据的说明补了「不会变的事实也会保留」', sroot().textContent.includes('不会变的事实也会保留'));
+    api.panel.close();
+});
+
+T('T45 事实进了写札记和折叠合并的请求,没进润色/篇章合并/整理锚点', async () => {
+    await resetWorld({ reserve: 3, foldThreshold: 1e9, preludeBudget: 1000 });
+    factsMod.setFacts(ctxNow(), '老陈左眼失明\n故事开始时是星历 300 年');
+    await loadHistory(12); await backfillAll();
+    S({ autoRecord: false });
+    const FB = '【不会变的事实(用户确认)】\n- 老陈左眼失明\n- 故事开始时是星历 300 年';
+    check('T45.1 札记请求体带事实块,且在轮次之前', fx.lastBatch.includes(FB) && fx.lastBatch.indexOf(FB) < fx.lastBatch.indexOf('【第1轮】'), fx.lastBatch.slice(0, 200));
+    check('T45.2 札记提示词带事实规则', fx.lastSystem.includes('这些是用户亲自确认的事实。原文里若有与之不一致的写法,记录时照事实写,不要把原文的说法记成事实,也不要在记录里加「已确认」之类的说明;并按第 13 条把这处不一致报出来。') && fx.lastSystem.includes('13. conflicts:'), fx.lastSystem.slice(-200));
+    fx.draft = '长'.repeat(1500); // 前情长了才会触发篇章合并
+    await recorder.foldNowExclusive(ctxNow());
+    check('T45.3 折叠合并请求体带事实块', fx.lastMerge.includes(FB), fx.lastMerge.slice(-200));
+    check('T45.4 折叠提示词带事实规则', fx.systems.some(sy => sy.includes('剧情记忆整理员') && sy.includes('这些是用户亲自确认的事实,各分节的内容不得与之矛盾。')));
+    check('T45.5 润色请求体没有事实', fx.calls.polish === 1 && !fx.lastPolish.includes('老陈左眼失明') && !fx.lastPolish.includes('不会变的事实'));
+    await recorder.foldNowExclusive(ctxNow());
+    check('T45.6 篇章合并请求体没有事实(且确实发生了合并)', fx.calls.chapter === 1 && !fx.lastChapter.includes('老陈左眼失明') && !fx.lastChapter.includes('不会变的事实'), `chapter=${fx.calls.chapter}`);
+    await recorder.tidyAnchorsExclusive(ctxNow());
+    check('T45.7 整理锚点请求体没有事实', fx.calls.tidy === 1 && !fx.lastTidy.includes('老陈左眼失明') && !fx.lastTidy.includes('不会变的事实'));
+    // 没有事实:请求体里没有这一段
+    await resetWorld({ reserve: 3 }); await loadHistory(6); await backfillAll();
+    check('T45.8 没有事实时札记请求体不带事实块', !fx.lastBatch.includes('不会变的事实') && !fx.lastBatch.includes('【上一段记录结束时】') && !fx.lastBatch.includes('【已记下的固定信息】'));
+});
+
+T('T46 札记的 date:规整、上一则的日期和现场、重写中间一则、没有札记时用长期记忆', async () => {
+    const n = recorder.normalizeCapsules;
+    const one = (extra) => n({ capsules: [{ rounds: [1], title: 't', text: 'x', ...extra }] }, 1, 5)[0];
+    eq('T46.1 date 规整:去首尾空白、换行压成空格', one({ date: '  8月19日\n 傍晚  ' }).date, '8月19日 傍晚');
+    eq('T46.2 date 截到 20 字', one({ date: '长'.repeat(40) }).date.length, 20);
+    check('T46.3 date/dateSaid 缺失或类型不对当空串', one({}).date === '' && one({ date: 5 }).date === '' && one({ dateSaid: ['x'] }).dateSaid === '');
+    // 两批:第二批的请求里要有第一批最后一则的日期和现场
+    await resetWorld({ reserve: 3, batchMaxRounds: 3 });
+    S({ autoRecord: false });
+    let seq = 0;
+    fx.capsExtra = () => ({ date: `8月${++seq}日` });
+    fx.nowFn = (grp) => `地点:站台${seq + 1}\n在场:甲、乙`;
+    await loadHistory(8); await backfillAll();
+    const d = data();
+    check('T46.4 札记存了 date', d.capsules.length === 6 && d.capsules.map(c => c.date).join() === '8月1日,8月2日,8月3日,8月4日,8月5日,8月6日', JSON.stringify(d.capsules.map(c => c.date)));
+    const batchPrompts = fx.prompts.filter(p => p.includes('【第1轮】'));
+    check('T46.5 第一批没有「上一段」(前面没有札记、没有长期记忆)', !batchPrompts[0].includes('【上一段记录结束时】'));
+    check('T46.6 第二批的请求带上一批最后一则的日期和现场', batchPrompts[1].includes('【上一段记录结束时】\n日期:8月3日\n现场:\n地点:站台4\n在场:甲、乙\n\n【第1轮】') || (batchPrompts[1].includes('【上一段记录结束时】\n日期:8月3日\n现场:\n') && batchPrompts[1].indexOf('【上一段记录结束时】') < batchPrompts[1].indexOf('【第1轮】')), batchPrompts[1].slice(0, 200));
+    // 重写中间一则:取它前面那则(8月1日),不是数组最后一则
+    const mid = d.capsules[1];
+    fx.prompts.length = 0;
+    const rr = await recorder.rewriteCapsule(ctxNow(), mid.id);
+    check('T46.7 重写中间一则:请求里是它前面那则的日期,不是最后一则的', rr?.ok && fx.prompts[0].includes('【上一段记录结束时】\n日期:8月1日\n') && !fx.prompts[0].includes('日期:8月6日') && !fx.prompts[0].includes('日期:8月2日'), fx.prompts[0]?.slice(0, 160));
+    check('T46.8 重写后 date 用这次模型给的', /^8月\d+日$/.test(mid.date) && mid.date !== '8月2日', mid.date);
+    // 前面没有札记:用长期记忆的当前状态
+    await resetWorld({ reserve: 3, batchMaxRounds: 3 });
+    S({ autoRecord: false });
+    await loadHistory(8);
+    const d2 = stateMod.ensureData(ctxNow());
+    d2.memory = { sections: { prelude: '前情。', people: '', now: '地点:车站\n在场:甲、乙', timeline: '', open: '' }, retired: {}, text: '', tokens: 0, ts: 1 };
+    memMod.rebuildText(d2);
+    await backfillAll();
+    const bp = fx.prompts.filter(p => p.includes('【第1轮】'));
+    check('T46.9 前面没有札记:第一批用长期记忆的当前状态(只有现场,没有日期行)', bp[0].includes('【上一段记录结束时】\n现场:\n地点:车站\n在场:甲、乙\n\n【第1轮】') && !bp[0].includes('日期:'), bp[0].slice(0, 160));
+    check('T46.10 上一则既没有 date 也没有 now:同样退回长期记忆的当前状态', bp[1].includes('【上一段记录结束时】\n现场:\n地点:车站'), bp[1].slice(0, 160));
+    // 没有长期记忆也没有札记:不加这一段(T45.8 已验);提示词里有日期规则
+    const sys = promptsMod.capsulePrompt(5);
+    check('T46.11 提示词:日期规则五条、dateSaid、now 只要求与 date 一致', sys.includes('楼层数、轮数不代表天数') && sys.includes('dateSaid') && sys.includes('时间那一行写日期和时刻,日期要与 date 字段一致。') && !sys.includes('不许推算'));
+});
+
+T('T47 dateSaid:生成 date 提醒,札记的 date 是沿用的;「改用这一楼的日期」', async () => {
+    await resetWorld({ reserve: 3, batchMaxRounds: 12 });
+    S({ autoRecord: false });
+    fx.capsExtra = (grp) => (grp[0].n === 2 ? { date: '8月27日', dateSaid: '7月31日' } : (grp[0].n === 3 ? { date: '8月28日', dateSaid: '8月28日' } : { date: '8月27日', dateSaid: '' }));
+    await loadHistory(8); await backfillAll();
+    const d = data();
+    const al = data().alerts || [];
+    eq('T47.1 只有 round 2 产生提醒(dateSaid 与 date 相同的不算)', al.length, 1);
+    const cap = d.capsules[1];
+    check('T47.2 提醒的内容:kind/was/now/capId', al[0].kind === 'date' && al[0].was === '8月27日' && al[0].now === '7月31日' && al[0].capId === cap.id && !!al[0].id && al[0].ts > 0, JSON.stringify(al[0]));
+    eq('T47.3 札记的 date 是沿用的那个,不是原文的', cap.date, '8月27日');
+    const capEnd = idxOfCap(cap).ti + 1;
+    check('T47.4 楼号 = 札记终点楼,并存了楼层 id', al[0].floor === capEnd && factsMod.alertFloorNo(ctxNow(), al[0]) === capEnd && al[0].floorId === cap.toId, `floor=${al[0].floor} end=${capEnd}`);
+    check('T47.5 dateSaid 不存进札记', !('dateSaid' in cap));
+    // 改用这一楼的日期
+    S({ autoRecord: false });
+    check('T47.6 注入里该则带 〔8月27日〕(与最新一则同日,所以多一个同日标记)', inject.refreshInject(ctxNow()).includes('〔8月27日·与当前同一天〕记录2:'));
+    const ok = factsMod.adoptAlertDate(ctxNow(), al[0].id);
+    check('T47.7 改用后:札记 date 变成 now,提醒没了', ok && cap.date === '7月31日' && (data().alerts || []).length === 0, JSON.stringify(data().alerts));
+    check('T47.8 注入立刻用新日期', ext.last.value.includes('〔7月31日〕记录2:'), ext.last.value.slice(-400));
+    eq('T47.9 已经写在它后面的札记不自动改', d.capsules[2].date, '8月28日');
+    eq('T47.10 对不存在的提醒返回 false', factsMod.adoptAlertDate(ctxNow(), 'nope'), false);
+    // 提示词里的日期字段在三种语言下不影响 JSON 字段名
+    const fl = promptsMod.langNote('ja');
+    check('T47.11 语言说明里 date 属于自由书写内容,新标签「特征:」「称呼:」进了固定标签说明', fl.includes('故事内日期') && fl.includes('「特征:」「称呼:」'));
+});
+
+T('T48 注入:近期记录带日期、同日标记、召回带日期、三种语言', async () => {
+    await setupCaps(12); S({ autoRecord: false });
+    let d = data();
+    const dates = ['8月18日', '8月19日', '', '8月19日', '8月19日', '', '', '', '', ''];
+    d.capsules.forEach((c, i) => { if (dates[i]) c.date = dates[i]; });
+    S({ injectBudgetRatio: 0.8 });
+    let v = inject.refreshInject(ctxNow());
+    const line = (n) => (v.split('\n').find(l => l.startsWith('· ') && l.includes(`记录${n}:`)) || '');
+    eq('T48.1 有日期的带 〔日期〕(旧的、不同日)', line(1).startsWith('· 〔8月18日〕记录1:'), true);
+    eq('T48.2 与最新一则同日的旧札记加「与当前同一天」', line(2).startsWith('· 〔8月19日·与当前同一天〕记录2:') && line(4).startsWith('· 〔8月19日·与当前同一天〕记录4:'), true);
+    eq('T48.3 最新那一则自己不加同日标记', line(5).startsWith('· 〔8月19日〕记录5:'), true);
+    check('T48.4 没有日期的不加任何标记', [3, 6, 7, 8, 9, 10].every(n => line(n).startsWith(`· 记录${n}:`)), [3, 6].map(line).join('|'));
+    eq('T48.5 同日标记只出现 2 次', (v.match(/与当前同一天/g) || []).length, 2);
+    // 最新一则没有日期:往前找最新带日期的那一则
+    const tokWith = inject.injectStats.last.parts.recent;
+    d.capsules.forEach(c => { delete c.date; });
+    v = inject.refreshInject(ctxNow());
+    check('T48.6 全都没有日期:不出现 〔 或同日标记', !v.includes('〔') && !v.includes('与当前同一天'));
+    check('T48.7 日期标记算进 recent 的统计', tokWith > inject.injectStats.last.parts.recent, `${tokWith} vs ${inject.injectStats.last.parts.recent}`);
+    // 召回的旧记录带日期,但不加同日标记
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false, injectBudgetRatio: 0.8 });
+    fx.keysFn = (grp) => (grp[0].n === 1 ? ['怀表'] : [`词${grp[0].n}号`]); // 召回索引按札记数据缓存:关键词要在折叠前就有
+    await loadHistory(14); await backfillAll();
+    await recorder.foldNowExclusive(ctxNow());
+    d = data();
+    const folded = d.capsules.filter(c => c.folded);
+    folded[0].date = '8月19日';
+    const unf = d.capsules.filter(c => !c.folded);
+    unf[unf.length - 1].date = '8月19日';
+    chat[chat.length - 2].mes += '他又摸了摸那块怀表。';
+    v = inject.refreshInject(ctxNow());
+    const rIdx = v.indexOf('## 相关的旧记录');
+    const recallPart = v.slice(rIdx, v.indexOf('## 近期记录'));
+    check('T48.8 召回的旧记录行首有 #范围 和 〔日期〕', rIdx >= 0 && /^· #\d+(–\d+)? 〔8月19日〕记录/m.test(recallPart), recallPart);
+    check('T48.9 召回的不加同日标记(即使和最新一则同日)', !recallPart.includes('与当前同一天') && /与当前同一天/.test(v) === false, v.slice(-300));
+    // 三种语言
+    unf[0].date = '8月19日';
+    S({ recordLang: 'ja' });
+    v = inject.refreshInject(ctxNow());
+    check('T48.10 日语:同日标记与 MEMORY_HEADER 后的那句', v.includes('〔8月19日·現在と同じ日〕') && v.includes('メッセージの数は日数ではなく') && v.includes('「どれくらい前」'), v.slice(0, 300));
+    S({ recordLang: 'en' });
+    v = inject.refreshInject(ctxNow());
+    check('T48.11 英语:方括号、日期文字不翻译', v.includes('[8月19日 · same day as now] ') && v.includes('The number of messages is not a number of days') && !v.includes('〔'), v.slice(0, 300));
+    check('T48.11b 英语召回行:#范围 [日期]', /^· #\d+(–\d+)? \[8月19日\] /m.test(v), v);
+    S({ recordLang: 'zh' });
+    v = inject.refreshInject(ctxNow());
+    check('T48.12 中文:MEMORY_HEADER 后有那一句', v.includes(OLD_HEADER + DATE_SENTENCE) && promptsMod.MEMORY_HEADER === OLD_HEADER + DATE_SENTENCE);
+});
+
+T('T49 折叠请求:记录行带日期、固定外貌与称呼两段材料、提示词新规则', async () => {
+    await setupCaps(10); S({ autoRecord: false });
+    let d = data();
+    d.capsules[0].date = '8月19日';
+    d.capsules[0].looks = [{ who: '老陈', t: '左眼失明,眼眶有一道旧疤' }];
+    d.capsules[1].calls = [{ who: '甲', to: '乙', as: '小乙', changed: true }, { who: '丙', to: '乙', as: '乙先生', changed: false }];
+    await recorder.foldNowExclusive(ctxNow());
+    const m = fx.lastMerge;
+    check('T49.1 带日期的记录行:`1. #1–2 〔8月19日〕标题:正文`', /^1\. #1–2 〔8月19日〕记录1:/m.test(m), m.slice(m.indexOf('【待合并')));
+    check('T49.2 没有日期的不带', /^2\. #3–4 记录2:/m.test(m), m.slice(m.indexOf('【待合并'), m.indexOf('【待合并') + 200));
+    check('T49.3 固定外貌一段', m.includes('【这批记录里写到的固定外貌】\n【序号1】老陈:左眼失明,眼眶有一道旧疤'), m.slice(-500));
+    check('T49.4 称呼一段(明确改口标出来,没改口的不标)', m.includes('【这批记录里出现的称呼】\n【序号2】甲 → 乙:「小乙」(明确改口);丙 → 乙:「乙先生」\n'), m.slice(-500));
+    check('T49.5 两段在「人物变化」之后、「新锚点」之前', m.indexOf('【这批记录的人物变化】') < m.indexOf('【这批记录里写到的固定外貌】') && m.indexOf('【这批记录里出现的称呼】') < m.indexOf('【这批记录的新锚点】'));
+    // 没有时写 (无)
+    await setupCaps(10); S({ autoRecord: false });
+    await recorder.foldNowExclusive(ctxNow());
+    check('T49.6 没有外貌、称呼时两段都写(无)', fx.lastMerge.includes('【这批记录里写到的固定外貌】\n(无)') && fx.lastMerge.includes('【这批记录里出现的称呼】\n(无)') && !fx.lastMerge.includes('不会变的事实'));
+    // 提示词
+    const P = promptsMod.PROMPT_FOLD_MERGE;
+    check('T49.7 人物块格式加「特征」「称呼」两行,在「来由」之后', P.indexOf('来由:#楼层') < P.indexOf('特征:外表上固定的东西(瞳色、发色、体格、伤疤、残疾等),只写原文写到过的') && P.indexOf('特征:外表上固定的东西') < P.indexOf('称呼:叫某人「……」;某人叫他「……」(只写主要人物之间的)') && P.includes('没有内容的行不写'));
+    check('T49.8 人物更新规则补了三条(特征只增不改、称呼、不受 b 条限制)', P.includes('i. 特征只增不改') && P.includes('矛盾时,保留已有的,不要改(不一致由用户裁决)') && P.includes('j. 称呼:') && P.includes('明确改口') && P.includes('k. 特征、称呼这两行不受 b 条限制'));
+    check('T49.9 时间线:楼层后带日期、没带日期的不补;当前状态以最新一条记录的日期为准', P.includes('在 #楼层 后面写上该日期(如「#3–8 8月19日 ……」);记录没带日期的不要自己补') && P.includes('故事内的时间以最新一条记录的日期为准') && !P.includes('不许自己推算') && !P.includes('原文有明确的时间说法'));
+    check('T49.10 补充必留点的 d:优先固定外观,100 字', P.includes('优先写这件东西固定的外观(颜色、材质、形状、数量、上面的字或图案),其次才是来历和寓意,尽量用原文词句,100 字以内,只能取自该记录的线索'));
+    const C = promptsMod.capsulePrompt(5);
+    check('T49.11 札记提示词物品 d:固定外观优先、100 字、补一条带 d 的物品必留点', C.includes('优先写这件东西固定的外观(颜色、材质、形状、数量、上面的字或图案),其次才是来历和寓意,尽量用原文词句,100 字以内') && C.includes('这件东西已经出现过、这一段才写到它的外观时,也可以为它记一条带 d 的物品必留点') && !C.includes('80 字以内'));
+    check('T49.12 固定标签说明补「特征:」「称呼:」', promptsMod.langNote('ja').includes('「来由:」「特征:」「称呼:」') && promptsMod.langNote('en').includes('「特征:」「称呼:」'));
+    check('T49.13 提示词没有真实作品/角色名(只用中性例子)', !/哈利|柯南|火影|鸣人|路飞/.test(C + P));
+});
+
+T('T50 looks / calls 的规整与存档', async () => {
+    const n = recorder.normalizeCapsules;
+    const mk = (extra) => n({ capsules: [{ rounds: [1], title: 't', text: 'x', ...extra }] }, 1, 5)[0];
+    const looks = mk({ looks: [{ who: '甲', t: '长'.repeat(90) }, { who: '乙', t: '蓝色的眼睛' }, { who: '', t: '没有名字' }, { who: '丙', t: '' }, 'x', null, { who: '丁', t: '左手有疤' }, { who: '戊', t: '多出来的第四条' }] }).looks;
+    check('T50.1 looks:最多 3 条、t 截到 60、缺 who/t 的丢掉', looks.length === 3 && looks[0].t.length === 60 && looks.map(x => x.who).join() === '甲,乙,丁', JSON.stringify(looks));
+    const calls = mk({ calls: [
+        { who: '甲', to: '乙', as: '小乙', changed: true }, { who: '甲', to: '乙', as: '乙', changed: 'true' }, { who: '丙', to: '乙', as: '乙先生', changed: 1 },
+        { who: '丙', to: '甲', as: '前辈' }, { who: '丙', to: '', as: '无对象' }, { who: '丁', to: '甲', as: '' }, { who: '戊', to: '甲', as: '老师', changed: true }, { who: '己', to: '甲', as: '第五条' },
+    ] }).calls;
+    check('T50.2 calls:最多 4 条、缺项的丢掉', calls.length === 4 && calls.map(x => x.as).join() === '小乙,乙,乙先生,前辈', JSON.stringify(calls));
+    check('T50.3 changed 只认布尔 true("true"、1、缺省都是 false)', calls.map(x => x.changed).join() === 'true,false,false,false', JSON.stringify(calls));
+    check('T50.4 非数组当空', mk({ looks: 'x', calls: { who: 'a' } }).looks.length === 0 && mk({}).calls.length === 0);
+    // 落库:有才存,没有不存
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    fx.capsExtra = (grp) => (grp[0].n === 1 ? { looks: [{ who: '老陈', t: '左眼失明' }], calls: [{ who: '甲', to: '乙', as: '小乙', changed: true }] } : { looks: [], calls: [] });
+    await loadHistory(6); await backfillAll();
+    const d = data();
+    check('T50.5 札记存了 looks/calls', JSON.stringify(d.capsules[0].looks) === '[{"who":"老陈","t":"左眼失明"}]' && d.capsules[0].calls[0].changed === true);
+    check('T50.6 空数组不存字段', d.capsules.slice(1).every(c => !('looks' in c) && !('calls' in c) && !('date' in c)));
+});
+
+T('T51 人物块带「特征」「称呼」:解析、筛选、注入、三种语言、面板', async () => {
+    const people = '### 老陈/ろうちん\n倾向:在遇到麻烦时倾向沉默\n当前:守着旧宅\n来由:#3 某事 → 从甲变成乙\n特征:左眼失明,眼眶有一道旧疤\n称呼:叫乙「小乙」;乙叫他「陈叔」\n### 丙\n倾向:在A时倾向B\n当前:赶路';
+    const blocks = peopleMod.parsePeople(people);
+    check('T51.1 带特征、称呼两行的人物块完整进 raw', blocks.length === 2 && blocks[0].raw === '### 老陈/ろうちん\n倾向:在遇到麻烦时倾向沉默\n当前:守着旧宅\n来由:#3 某事 → 从甲变成乙\n特征:左眼失明,眼眶有一道旧疤\n称呼:叫乙「小乙」;乙叫他「陈叔」' && blocks[1].raw.endsWith('当前:赶路'), JSON.stringify(blocks.map(b => b.raw)));
+    check('T51.2 标题带「/」别名:两个名字都认', blocks[0].names.join() === '老陈,ろうちん');
+    const sel = peopleMod.selectPeople(blocks, '', '昨天听说ろうちん回来了');
+    check('T51.3 筛选:用别名提起时能选中人物块', sel.chosen.length === 1 && sel.chosen[0] === blocks[0], JSON.stringify(sel.chosen.map(b => b.names)));
+    // 注入
+    await setupCaps(6); S({ autoRecord: false });
+    const d = data();
+    d.memory = { sections: { prelude: '前情。', people, now: '地点:旧宅\n在场:老陈', timeline: '', open: '' }, retired: {}, text: '', tokens: 0, ts: 1 };
+    memMod.rebuildText(d);
+    let v = inject.refreshInject(ctxNow());
+    check('T51.4 中文注入:两行原样', v.includes('特征:左眼失明,眼眶有一道旧疤\n称呼:叫乙「小乙」;乙叫他「陈叔」'), v);
+    S({ recordLang: 'ja' }); v = inject.refreshInject(ctxNow());
+    check('T51.5 日语:行首标签换成「特徴:」「呼び方:」,正文不动', v.includes('特徴:左眼失明,眼眶有一道旧疤\n呼び方:叫乙「小乙」;乙叫他「陈叔」') && v.includes('傾向:在遇到麻烦时') && !v.includes('\n特征:') && !v.includes('\n称呼:'), v);
+    S({ recordLang: 'en' }); v = inject.refreshInject(ctxNow());
+    check('T51.6 英语:Features: / Forms of address:', v.includes('Features: 左眼失明,眼眶有一道旧疤\nForms of address: 叫乙「小乙」;乙叫他「陈叔」'), v);
+    S({ recordLang: 'zh' });
+    check('T51.7 锚点行 `[称呼] ` 不被「称呼:」的替换误伤', (() => { S({ recordLang: 'ja' }); const t = promptsMod.localizeInjection('[称呼] 乙开始叫甲「前辈」\n称呼:叫乙「小乙」', 'ja'); S({ recordLang: 'zh' }); return t === '[呼び方] 乙开始叫甲「前辈」\n呼び方:叫乙「小乙」'; })());
+    // 面板人物块
+    api.panel.open('memory'); api.panel.renderNow();
+    const rows = [...sroot().querySelectorAll('.mn-person')][0];
+    const labels = [...rows.querySelectorAll('.mn-lead-label')].map(e => e.textContent);
+    check('T51.8 长期记忆页人物块显示五行(含特征、称呼)', labels.join() === '倾向,当前,来由,特征,称呼', labels.join());
+    api.panel.close();
+});
+
+T('T52 「已记下的固定信息」:只带这一批提到的人和物、封顶 20 条、没有时不加', async () => {
+    const mkData = (n = 0) => ({
+        capsules: [{ id: 'cf', folded: true, points: [
+            { id: 'cf:0', k: '物品', t: '那只玩偶', key: '玩偶/ぬいぐるみ', d: '眼睛是绣上去的,耳朵垂着', at: 'x' },
+            { id: 'cf:1', k: '物品', t: '银色怀表', key: '怀表', d: '表盖有一道划痕', at: 'x' },
+            { id: 'cf:2', k: '物品', t: '一把钥匙', key: '钥匙', at: 'x' },           // 没有 d:不收
+            { id: 'cf:3', k: '约定', t: '玩偶的约定', key: '玩偶', d: '不该收', at: 'x' }, // 不是物品:不收
+            ...Array.from({ length: n }, (_, i) => ({ id: `cf:${10 + i}`, k: '物品', t: `物件${i}`, key: `物件${i}`, d: `外观${i}`, at: 'x' })),
+        ] }],
+        memory: { sections: { people: '### 老陈\n倾向:沉默\n特征:左眼失明,眼眶有一道旧疤\n### 乙\n特征:栗色短发\n### 丙\n当前:赶路\n### 丁/ディン\n特征:左手少一根手指' }, retired: {} },
+    });
+    const F = factsMod;
+    const b1 = F.fixedInfoBlock(mkData(), '老陈把玩偶放在桌上,没有说话。');
+    eq('T52.1 只带提到的人和物,人物特征在前、物品外观在后', b1, '【已记下的固定信息】\n人物特征:\n- 老陈:左眼失明,眼眶有一道旧疤\n物品外观:\n- 那只玩偶:眼睛是绣上去的,耳朵垂着');
+    check('T52.2 别名也算提到(物品 key 别名、人物标题别名)', F.fixedInfoBlock(mkData(), 'ぬいぐるみを抱えたディンが来た').includes('- 那只玩偶:') && F.fixedInfoBlock(mkData(), 'ぬいぐるみを抱えたディンが来た').includes('- 丁:左手少一根手指'));
+    eq('T52.3 一条都没有:返回空串', F.fixedInfoBlock(mkData(), '今天天气很好。'), '');
+    eq('T52.4 没有长期记忆:空串', F.fixedInfoBlock({ capsules: [], memory: null }, '老陈玩偶'), '');
+    const many = F.fixedInfoBlock(mkData(30), '老陈 乙 丁 玩偶 怀表 ' + Array.from({ length: 30 }, (_, i) => `物件${i}`).join(' '));
+    const lines = many.split('\n').filter(l => l.startsWith('- '));
+    check('T52.5 两类合计封顶 20 条,人物优先', lines.length === 20 && lines.slice(0, 3).every(l => /^- (老陈|乙|丁):/.test(l)), `${lines.length} ${lines.slice(0, 4).join('|')}`);
+    // 接进真实请求
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    pushFloor(true, 1, '老陈把玩偶放在桌上。'); pushFloor(false, 1, '他没有说话。');
+    for (let k = 2; k <= 6; k++) { pushFloor(true, k); pushFloor(false, k); }
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'chat-' + Math.random());
+    const dd = stateMod.ensureData(ctxNow());
+    Object.assign(dd, { capsules: mkData().capsules.map(c => ({ ...c, fromId: 'none', toId: 'none', text: '', tokens: 0 })), memory: { ...mkData().memory, sections: { prelude: '前情。', people: mkData().memory.sections.people, now: '', timeline: '', open: '' } } });
+    await backfillAll();
+    check('T52.6 札记请求体带固定信息块(老陈、玩偶),不带没提到的', fx.lastBatch.includes('【已记下的固定信息】\n人物特征:\n- 老陈:左眼失明,眼眶有一道旧疤\n物品外观:\n- 那只玩偶:眼睛是绣上去的,耳朵垂着\n\n【第1轮】') && !fx.lastBatch.includes('栗色短发') && !fx.lastBatch.includes('银色怀表'), fx.lastBatch.slice(0, 300));
+});
+
+T('T53 conflicts → 提醒:楼号、round 不合法、fact/attr、30 条封顶、重写/作废/清除', async () => {
+    const nc = memMod.normalizeConflicts;
+    const lst = nc([{ round: 2, about: '老陈', was: '左眼失明', now: '右眼蒙着眼罩' }, { round: 'x', about: '玩偶', was: '绣的', now: '扣子' }, { round: 9, about: '甲', was: '甲说', now: '乙说' }, { round: 1, about: '', was: 'a', now: 'b' }, { round: 1, about: '丙', was: '', now: 'b' }, 'x',
+        ...Array.from({ length: 8 }, (_, i) => ({ round: 1, about: `人${i}`, was: '长'.repeat(90), now: 'n' }))], 3);
+    check('T53.1 规整:最多 5 条、缺项丢掉、round 越界或非整数给 null、was 截 60', lst.length === 5 && lst[0].round === 2 && lst[1].round === null && lst[2].round === null && lst[3].was.length === 60, JSON.stringify(lst));
+    // 实际写入
+    await resetWorld({ reserve: 3, batchMaxRounds: 12 }); S({ autoRecord: false });
+    factsMod.setFacts(ctxNow(), '老陈左眼失明');
+    fx.conflictsFn = () => [
+        { round: 2, about: '老陈', was: '左眼失明', now: '右眼蒙着眼罩' },
+        { round: 99, about: '玩偶', was: '眼睛是绣的', now: '眼睛是扣子' },
+        { round: 1, about: '丙', was: '耳朵垂着', now: '耳朵立着' },
+    ];
+    await loadHistory(8); await backfillAll();
+    const d = data(), al = d.alerts;
+    eq('T53.2 产生 3 条提醒', al.length, 3);
+    check('T53.3 fact / attr 的区分:was 在事实里或 about 命中事实 → fact;其余 attr', al.map(a => a.kind).join() === 'fact,attr,attr', al.map(a => a.kind).join());
+    { // 模型标了 src 时以它为准(记录语言和事实的语言不同、was 被转述时,文字比对不上)
+        const ncs = memMod.normalizeConflicts([{ round: 1, src: 'fact', about: '乙', was: 'paraphrased', now: 'x' }, { round: 1, src: 'record', about: '乙', was: 'y', now: 'z' }, { round: 1, src: 'other', about: '乙', was: 'y', now: 'z' }], 2);
+        check('T53.3b src 只认 fact / record,其余丢掉', ncs.map(c => c.src || '-').join() === 'fact,record,-', JSON.stringify(ncs));
+    }
+    eq('T53.4 round 2 映射到该轮角色回复那一楼(第 4 楼)', factsMod.alertFloorNo(ctxNow(), al[0]), 4);
+    eq('T53.4b ……且挂在覆盖这一轮的那则札记上', al[0].capId, d.capsules[1].id);
+    const last = d.capsules[d.capsules.length - 1];
+    check('T53.5 round 不合法:落到札记终点楼(最后一则)', al[1].capId === last.id && factsMod.alertFloorNo(ctxNow(), al[1]) === idxOfCap(last).ti + 1, JSON.stringify(al[1]));
+    check('T53.6 round 1 → 第 2 楼', factsMod.alertFloorNo(ctxNow(), al[2]) === 2);
+    check('T53.7 提醒的字段', al.every(a => a.id && a.ts && a.floorId && a.about && a.was && a.now) && al[0].about === '老陈' && al[0].was === '左眼失明' && al[0].now === '右眼蒙着眼罩');
+    // 楼被删:楼号不显示(0)
+    // 30 条封顶:丢最旧
+    const extra = Array.from({ length: 40 }, (_, i) => ({ id: 'x' + i, kind: 'attr', capId: last.id, floor: 1, floorId: 'f', about: `人${i}`, was: 'a', now: 'b', ts: i }));
+    factsMod.pushAlerts(d, extra);
+    check('T53.8 最多保留 30 条未处理的,丢最旧的', d.alerts.length === 30 && d.alerts[0].id === 'x10' && d.alerts[29].id === 'x39', `${d.alerts.length} ${d.alerts[0].id}`);
+    d.alerts = al.slice();
+    // 重写:旧提醒作废,按这次的结果重新生成
+    fx.conflictsFn = null;
+    const mid = d.capsules[1];
+    await recorder.rewriteCapsule(ctxNow(), mid.id);
+    check('T53.9 重写后:属于它的提醒清掉,别的札记的还在', !data().alerts.some(a => a.capId === mid.id) && data().alerts.length === 2, JSON.stringify(data().alerts.map(a => a.capId)));
+    fx.conflictsFn = () => [{ round: 1, about: '甲', was: '甲旧', now: '甲新' }];
+    await recorder.rewriteCapsule(ctxNow(), mid.id);
+    const reAl = data().alerts.filter(a => a.capId === mid.id);
+    check('T53.10 重写时模型又报了:按重写后的 round 生成(一条),不重复', reAl.length === 1 && reAl[0].about === '甲', JSON.stringify(reAl));
+    // 作废:编辑覆盖那则札记的楼 → 提醒一并清掉
+    const victim = data().capsules[2];
+    S({ autoRecord: false });
+    data().alerts.push({ id: 'v1', kind: 'attr', capId: victim.id, floor: 6, floorId: victim.toId, about: '乙', was: 'a', now: 'b', ts: 1 });
+    const fiV = idxOfCap(victim).fi;
+    chat[fiV].mes += '(改)';
+    await eventSource.emit(eventTypes.MESSAGE_EDITED, fiV);
+    check('T53.11 札记被作废:它名下的提醒一并清掉', !data().capsules.some(c => c.id === victim.id) && !data().alerts.some(a => a.capId === victim.id), JSON.stringify(data().alerts.map(a => a.id)));
+    // 面板删除
+    const del = data().capsules[0];
+    data().alerts.push({ id: 'v2', kind: 'attr', capId: del.id, floor: 2, floorId: del.toId, about: '乙', was: 'a', now: 'b', ts: 1 });
+    api.panel.open('capsules'); api.panel.renderNow();
+    sroot().querySelector(`[data-action="toggle-cap"][data-id="${del.id}"]`).click(); await sleep(20);
+    sroot().querySelector(`[data-action="delete-cap"][data-id="${del.id}"]`).click(); await sleep(20);
+    sroot().querySelector(`[data-action="delete-cap"][data-id="${del.id}"]`).click(); await sleep(20);
+    check('T53.12 在面板里删除札记:提醒一并清掉', !data().capsules.some(c => c.id === del.id) && !data().alerts.some(a => a.id === 'v2'));
+    api.panel.close();
+    // 清除数据:提醒清空,事实还在
+    recorder.clearChatData(ctxNow());
+    const cd = ctxNow().chatMetadata.mnemosyne;
+    check('T53.13 清除数据:提醒清空,事实保留', !cd.alerts?.length && JSON.stringify(cd.facts) === '["老陈左眼失明"]', JSON.stringify(cd));
+    // 提取模式:不产生提醒、没有 date/looks/calls
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    fx.conflictsFn = () => [{ round: 1, about: '甲', was: 'a', now: 'b' }];
+    for (let k = 1; k <= 6; k++) { pushFloor(true, k); pushFloor(false, k, `<summary>第${k}件事发生了。</summary>`); }
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'x');
+    recorder.setSource(ctxNow(), { mode: 'extract', rule: { type: 'tag', tag: 'summary' } });
+    await backfillAll();
+    check('T53.14 提取模式:不产生提醒,札记没有 date/looks/calls', data().capsules.length > 0 && !(data().alerts || []).length && data().capsules.every(c => !c.date && !c.looks && !c.calls), JSON.stringify(data().alerts));
+});
+
+// 面板测试用:往数据里塞提醒
+function seedAlerts(kinds) {
+    const d = data();
+    d.alerts = kinds.map((k, i) => {
+        const cap = d.capsules[Math.min(i + 1, d.capsules.length - 1)];
+        return k === 'date'
+            ? { id: 'al' + i, kind: 'date', capId: cap.id, floor: idxOfCap(cap).ti + 1, floorId: cap.toId, about: '', was: '8月27日', now: '7月31日', ts: 100 + i }
+            : { id: 'al' + i, kind: k, capId: cap.id, floor: idxOfCap(cap).ti + 1, floorId: cap.toId, about: '老陈', was: '左眼失明', now: '右眼蒙着眼罩', ts: 100 + i };
+    });
+    return d.alerts;
+}
+const clickBtn = async (sel) => { const el = sroot().querySelector(sel); if (!el) throw new Error('找不到 ' + sel); el.click(); await sleep(30); return el; };
+
+T('T54 首页提醒与三个按钮;事实块的编辑、钉住(不直接保存)', async () => {
+    await setupCaps(12); S({ autoRecord: false });
+    // ── 提醒的显示 ──
+    seedAlerts(['attr', 'date']);
+    api.panel.open('home'); api.panel.renderNow();
+    let rows = [...sroot().querySelectorAll('.mn-notes-alert .mn-note')];
+    check('T54.1 提醒组紧跟在失败条的位置(统计卡之后、大按钮之前)', rows.length === 2 && sroot().querySelector('.mn-notes-alert').previousElementSibling?.classList.contains('mn-stats'));
+    const attrRow = rows.find(r => r.dataset.alert === 'attr'), dateRow = rows.find(r => r.dataset.alert === 'date');
+    const capEnd = (i) => idxOfCap(data().capsules[i]).ti + 1;
+    check('T54.2 attr:标题带楼号、记下的/这一楼、三个按钮、小字', attrRow.querySelector('b').textContent === `第 ${capEnd(1)} 楼:老陈的写法和记下的不一样`
+        && attrRow.textContent.includes('记下的:左眼失明') && attrRow.textContent.includes('这一楼:右眼蒙着眼罩')
+        && [...attrRow.querySelectorAll('button')].map(b => b.textContent).join() === '钉住记下的,钉住这一楼的,不用管'
+        && attrRow.querySelector('small').textContent === '正文写错了的话,可以回到这一楼改掉。钉住之后,模型以后都按钉住的说法写。', attrRow.textContent);
+    check('T54.3 date:标题、沿用的/这一楼写的、两个按钮、小字', dateRow.querySelector('b').textContent === `第 ${capEnd(2)} 楼写的日期比之前早`
+        && dateRow.textContent.includes('记录沿用的:8月27日') && dateRow.textContent.includes('这一楼写的:7月31日')
+        && [...dateRow.querySelectorAll('button')].map(b => b.textContent).join() === '改用这一楼的日期,不用管'
+        && dateRow.querySelector('small').textContent === '之后新写的札记会从这个日期接着算;已经写好的可以在札记页里手动改日期。');
+    // fact:没有「钉住记下的」,第二个按钮改名
+    seedAlerts(['fact']); api.panel.renderNow();
+    check('T54.4 fact:按钮是「改用这一楼的」「不用管」', [...sroot().querySelectorAll('.mn-notes-alert button')].map(b => b.textContent).join() === '改用这一楼的,不用管');
+    // 楼被删了:不显示楼号
+    data().alerts[0].floorId = 'gone'; api.panel.renderNow();
+    eq('T54.5 楼被删了:标题不带楼号', sroot().querySelector('.mn-notes-alert b').textContent, '老陈的写法和记下的不一样');
+    // 超过 3 条:只显示最新 3 条,「还有 N 条」展开
+    seedAlerts(['attr', 'attr', 'attr', 'attr', 'attr']); api.panel.renderNow();
+    eq('T54.6 5 条只显示 3 条', sroot().querySelectorAll('.mn-notes-alert .mn-note').length, 3);
+    check('T54.6b 显示的是最新 3 条', [...sroot().querySelectorAll('.mn-notes-alert .mn-note')].length === 3 && sroot().querySelector('[data-action="alert-dismiss"]').dataset.id === 'al4');
+    eq('T54.7 「还有 2 条」', sroot().querySelector('.mn-alerts-more').textContent.trim(), '还有 2 条');
+    await clickBtn('.mn-alerts-more');
+    eq('T54.8 展开后 5 条', sroot().querySelectorAll('.mn-notes-alert .mn-note').length, 5);
+    await clickBtn('.mn-alerts-more');
+    eq('T54.8b 再点收起', sroot().querySelectorAll('.mn-notes-alert .mn-note').length, 3);
+    // ── 三个按钮(每一步重新塞提醒,免得被「只显示 3 条」挡住) ──
+    factsMod.setFacts(ctxNow(), '故事开始于星历 300 年');
+    seedAlerts(['attr', 'attr', 'date']); api.panel.renderNow();
+    await clickBtn('[data-action="alert-dismiss"][data-id="al1"]');
+    check('T54.9 「不用管」:清掉这一条,别的什么都不做(事实不变、还在首页)', data().alerts.length === 2 && !data().alerts.some(a => a.id === 'al1') && JSON.stringify(data().facts) === '["故事开始于星历 300 年"]' && !!sroot().querySelector('.mn-stats'));
+    // 钉住记下的
+    await clickBtn('[data-action="alert-pin-was"][data-id="al0"]');
+    let ta = sroot().querySelector('textarea[data-edit="facts"]');
+    check('T54.10 「钉住记下的」:跳到长期记忆页的事实编辑框,原内容后面追加一行 about:对应那句', !!ta && ta.value === '故事开始于星历 300 年\n老陈:左眼失明' && !!sroot().querySelector('[data-block="facts"]'), ta?.value);
+    check('T54.11 不直接保存:data.facts 还是旧的;提醒已清掉', JSON.stringify(data().facts) === '["故事开始于星历 300 年"]' && !data().alerts.some(a => a.id === 'al0'));
+    check('T54.12 光标落在追加那一行末尾', sroot().activeElement === ta && ta.selectionStart === ta.value.length && ta.selectionEnd === ta.value.length);
+    check('T54.12b 钉提醒时不显示锚点那句提示', !sroot().querySelector('.mn-facts-hint'));
+    // 取消:不保存
+    await clickBtn('[data-action="cancel-facts"]');
+    check('T54.13 取消:不保存', JSON.stringify(data().facts) === '["故事开始于星历 300 年"]' && !sroot().querySelector('textarea[data-edit="facts"]'));
+    // 钉住这一楼的 → 手改 → 保存
+    seedAlerts(['attr']); api.panel.goto('home'); api.panel.renderNow();
+    await clickBtn('[data-action="alert-pin-now"][data-id="al0"]');
+    ta = sroot().querySelector('textarea[data-edit="facts"]');
+    eq('T54.14 「钉住这一楼的」:追加 about:这一楼的说法', ta.value, '故事开始于星历 300 年\n老陈:右眼蒙着眼罩');
+    ta.value = ta.value + '(戴着眼罩)'; ta.dispatchEvent(new Event('input', { bubbles: true }));
+    api.panel.renderNow(); // 编辑中重绘:内容不丢
+    eq('T54.15 编辑中重绘,输入的内容还在', sroot().querySelector('textarea[data-edit="facts"]').value, '故事开始于星历 300 年\n老陈:右眼蒙着眼罩(戴着眼罩)');
+    await clickBtn('[data-action="save-facts"]');
+    check('T54.16 点保存才写入', JSON.stringify(data().facts) === '["故事开始于星历 300 年","老陈:右眼蒙着眼罩(戴着眼罩)"]' && ext.last.value.includes('- 老陈:右眼蒙着眼罩(戴着眼罩)'), JSON.stringify(data().facts));
+    // fact 类的「改用这一楼的」
+    seedAlerts(['fact']); api.panel.goto('home'); api.panel.renderNow();
+    await clickBtn('[data-action="alert-pin-now"][data-id="al0"]');
+    check('T54.17 fact 的「改用这一楼的」行为相同:追加一行,不保存', sroot().querySelector('textarea[data-edit="facts"]').value.endsWith('\n老陈:右眼蒙着眼罩') && data().facts.length === 2);
+    await clickBtn('[data-action="cancel-facts"]');
+    // date 的「改用这一楼的日期」
+    seedAlerts(['date']); api.panel.goto('home'); api.panel.renderNow();
+    const dcap = data().capsules.find(c => c.id === data().alerts[0].capId);
+    await clickBtn('[data-action="alert-date"][data-id="al0"]');
+    check('T54.18 「改用这一楼的日期」:札记 date = now,提醒清掉', dcap.date === '7月31日' && !data().alerts.length);
+    api.panel.close();
+});
+
+T('T54b 事实块:空状态、占位、编辑;锚点「钉住」', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    api.panel.open('memory'); api.panel.renderNow();
+    check('T54b.1 没有长期记忆也没有事实:事实块照样显示,是页头之后的第一块', !!sroot().querySelector('[data-block="facts"]') && sroot().querySelector('.mn-main > section')?.dataset.block === 'facts', sroot().querySelector('.mn-main').innerHTML.slice(0, 200));
+    eq('T54b.2 空状态说明', sroot().querySelector('.mn-facts-empty').textContent, '写在这里的内容每次都会交给模型,并且优先于记忆里的说法。适合放不会随剧情改变的东西:外貌特征、物品的样子、只有某人能用的称呼、故事开始前的年份。');
+    eq('T54b.3 条数与 token', sroot().querySelector('[data-block="facts"] .mn-sec-sub').textContent, '0 条 · 约 0 token');
+    await clickBtn('[data-action="edit-facts"]');
+    const ta = sroot().querySelector('textarea[data-edit="facts"]');
+    eq('T54b.4 占位文字:四行例子(最后两行成对)', ta.placeholder, '一行一条,例如:\n老陈左眼失明\n那只玩偶的眼睛是绣上去的,不是扣子\n故事开始时是星历 300 年,主角 18 岁\n星历 287 年(主角 5 岁)老宅失火');
+    ta.value = ' 老陈左眼失明\n\n老陈左眼失明\n星历 287 年(主角 5 岁)老宅失火 '; ta.dispatchEvent(new Event('input', { bubbles: true }));
+    await clickBtn('[data-action="save-facts"]');
+    check('T54b.5 保存后规整:去空去重', JSON.stringify(data().facts) === '["老陈左眼失明","星历 287 年(主角 5 岁)老宅失火"]' && ctxNow().chatMetadata.mnemosyne.capsules.length === 0);
+    const rows = [...sroot().querySelectorAll('[data-block="facts"] .mn-tl-t')].map(e => e.textContent);
+    check('T54b.6 平时逐条显示;条数与 token', rows.join('|') === '老陈左眼失明|星历 287 年(主角 5 岁)老宅失火' && /^2 条 · 约 \d+ token$/.test(sroot().querySelector('[data-block="facts"] .mn-sec-sub').textContent), sroot().querySelector('[data-block="facts"]').textContent);
+    // 清空保存 → 回到空状态
+    await clickBtn('[data-action="edit-facts"]');
+    sroot().querySelector('textarea[data-edit="facts"]').value = '  \n';
+    await clickBtn('[data-action="save-facts"]');
+    check('T54b.7 全部删掉再保存:回到空状态,注入里没有事实块', !data().facts?.length && !!sroot().querySelector('.mn-facts-empty') && !(ext.last.value || '').includes('不会变的事实'));
+    // ── 锚点的「钉住」 ──
+    await setupCaps(10); S({ autoRecord: false });
+    await recorder.foldNowExclusive(ctxNow());
+    const d = data();
+    const item = memMod.activeAnchors(d).find(a => a.k === '物品');
+    d.capsules.find(c => c.id === item.cap.id).points.find(p => p.id === item.id).d = '眼睛是绣上去的,耳朵垂着';
+    memMod.rebuildText(d); inject.refreshInject(ctxNow());
+    factsMod.setFacts(ctxNow(), '老陈左眼失明');
+    api.panel.open('memory'); api.panel.renderNow();
+    if (sroot().querySelector('[data-action="toggle-akind"][data-kind="物品"]').getAttribute('aria-expanded') !== 'true') await clickBtn('[data-action="toggle-akind"][data-kind="物品"]');
+    const pins = [...sroot().querySelectorAll('[data-action="pin-anchor"]')];
+    check('T54b.8 锚点行有「钉住」按钮:图钉图标、aria-label、紧挨「撤下」', pins.length > 0 && pins[0].getAttribute('aria-label') === '钉住' && !!pins[0].querySelector('svg') && pins[0].nextElementSibling?.dataset.action === 'retire-anchor', pins[0]?.outerHTML);
+    const before = JSON.stringify(d.memory.retired);
+    const target = pins.find(b => b.dataset.id === item.id);
+    target.click(); await sleep(30);
+    const ta2 = sroot().querySelector('textarea[data-edit="facts"]');
+    eq('T54b.9 点钉住:事实框里追加 t(d),物品有来历时带括号', ta2.value, `老陈左眼失明\n${item.t}(眼睛是绣上去的,耳朵垂着)`);
+    eq('T54b.10 输入框上方的提示', sroot().querySelector('.mn-facts-hint').textContent, '已把这条带过来。只留不会变的部分,删掉「现在在哪、谁拿着」这类会变的内容,再保存。');
+    check('T54b.11 不直接保存,原锚点不撤下、不改动', JSON.stringify(data().facts) === '["老陈左眼失明"]' && JSON.stringify(data().memory.retired) === before && memMod.activeAnchors(data()).some(a => a.id === item.id));
+    check('T54b.12 光标在末尾、页面滚到事实块(焦点在输入框)', sroot().activeElement === ta2 && ta2.selectionStart === ta2.value.length);
+    await clickBtn('[data-action="cancel-facts"]');
+    // 不带 d 的锚点:只写 t
+    api.panel.renderNow();
+    if (sroot().querySelector('[data-action="toggle-akind"][data-kind="台词"]').getAttribute('aria-expanded') !== 'true') await clickBtn('[data-action="toggle-akind"][data-kind="台词"]');
+    const quote = memMod.activeAnchors(data()).find(a => a.k === '台词');
+    sroot().querySelector(`[data-action="pin-anchor"][data-id="${quote.id}"]`).click(); await sleep(30);
+    eq('T54b.13 没有来历的锚点只写 t', sroot().querySelector('textarea[data-edit="facts"]').value, `老陈左眼失明\n${quote.t}`);
+    api.panel.close();
+});
+
+T('T55 悬浮球角标:有未处理提醒时亮,清完熄', async () => {
+    await setupCaps(8); S({ autoRecord: false });
+    busMod.setError(null); busMod.setFoldError(null);
+    const fab = document.getElementById('mnemosyne-fab');
+    check('T55.0 前置:有悬浮球、没有提醒时不亮', !!fab && !fab.classList.contains('mn-alert'));
+    seedAlerts(['attr', 'date']); busMod.emitChange();
+    check('T55.1 有提醒:亮', fab.classList.contains('mn-alert'));
+    factsMod.dismissAlert(ctxNow(), 'al0');
+    check('T55.2 清掉一条还有一条:仍亮', fab.classList.contains('mn-alert'));
+    factsMod.dismissAlert(ctxNow(), 'al1');
+    check('T55.3 清完:熄', !fab.classList.contains('mn-alert'));
+    busMod.setError(new Error('x'));
+    check('T55.4 记录失败照旧会亮', fab.classList.contains('mn-alert'));
+    busMod.setError(null);
+    check('T55.5 失败清掉、没有提醒:熄', !fab.classList.contains('mn-alert'));
+    // 写札记时产生提醒 → 亮;换聊天(没数据)→ 熄
+    fx.conflictsFn = () => [{ round: 1, about: '老陈', was: 'a', now: 'b' }];
+    S({ autoRecord: true }); await speak(30); await speak(31);
+    check('T55.6 新写的札记带来提醒:亮', (data().alerts || []).length > 0 && fab.classList.contains('mn-alert'));
+    chat.length = 0; Object.keys(ctxNow().chatMetadata).forEach(k => delete ctxNow().chatMetadata[k]);
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'other');
+    check('T55.7 换到没有数据的聊天:熄', !fab.classList.contains('mn-alert'));
+});
+
+T('T56 关键词别名:开关生效条件、提示词里出现/不出现、放宽的上限、别名能命中', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    const eff = () => settingsMod.effectiveInputLang(ctxNow(), S({}));
+    eq('T56.1 默认空 = 和记录语言相同,不生效', [S({}).inputLang, eff()].join('|'), '|');
+    S({ recordLang: 'zh', inputLang: 'zh' });
+    eq('T56.2 与记录语言相同:不生效', eff(), '');
+    S({ recordLang: 'ja', inputLang: 'zh' });
+    check('T56.3 与记录语言不同:生效,llmOptsFrom 带进 opts', eff() === 'zh' && llmMod.llmOptsFrom(ctxNow(), S({})).inputLang === 'zh' && llmMod.llmOptsFrom(ctxNow(), S({})).lang === 'ja');
+    S({ inputLang: 'xx' }); eq('T56.4 不是三种之一:不生效', eff(), '');
+    S({ inputLang: 'ja' }); eq('T56.4b 输入 ja、记录 ja:不生效', eff(), '');
+    world.presetName = '预设甲'; S({ inputLang: 'zh', presetLang: { 预设甲: 'zh' } });
+    eq('T56.5 记录语言跟预设走:预设下是 zh,输入语言 zh → 不生效', eff(), '');
+    world.presetName = '';
+    // 提示词
+    S({ recordLang: 'ja', inputLang: 'zh', presetLang: {} });
+    await loadHistory(6); await backfillAll();
+    const capSys = fx.lastSystem;
+    check('T56.6 札记提示词:追加别名说明,在语言说明之后', capSys.includes('关键词别名:points 的 key 和 keys 里的每个词,除了原文写法之外,再用「/」(key)或另起一项(keys)补一个简体中文的常用叫法,方便用户用简体中文提起时匹配。人名、地名这类专名按简体中文里通行的写法(没有通行写法就不补)。别名只用于匹配,记录正文仍照原文。')
+        && capSys.indexOf('关键词别名') > capSys.indexOf('日语(日本語)'), capSys.slice(-420));
+    await recorder.foldNowExclusive(ctxNow());
+    const foldSys = fx.systems.filter(sy => sy.includes('剧情记忆整理员')).pop();
+    check('T56.7 折叠提示词:人物块标题、newPoints 的 key', foldSys.includes('人物块标题写成「### 原文名字/简体中文写法」,方便匹配;newPoints 的 key 同样补一个简体中文的别名。') && foldSys.indexOf('人物块标题写成') > foldSys.indexOf('日语(日本語)'), foldSys.slice(-300));
+    const others = fx.systems.filter(sy => sy.includes('文字润色师') || sy.includes('前情编辑') || sy.includes('锚点整理员'));
+    check('T56.8 润色/篇章合并/整理锚点提示词不带别名要求', others.length > 0 && others.every(sy => !sy.includes('别名只用于匹配') && !sy.includes('人物块标题写成')), String(others.length));
+    S({ inputLang: '', autoRecord: true }); fx.systems.length = 0; fx.lastSystem = '';
+    await speak(40); await speak(41);
+    check('T56.9 开关不生效时札记提示词里没有那一段', fx.lastSystem !== '' && !fx.lastSystem.includes('关键词别名') && fx.lastSystem.includes('日语(日本語)'));
+    S({ inputLang: 'ja' }); fx.lastSystem = '';
+    await speak(42); await speak(43);
+    check('T56.10 输入语言 = 记录语言时同样没有', fx.lastSystem !== '' && !fx.lastSystem.includes('关键词别名'));
+    S({ recordLang: 'zh', inputLang: 'en' }); fx.lastSystem = '';
+    await speak(44); await speak(45);
+    check('T56.11 记录语言中文、输入语言英语:提示词没有日语说明、有英语别名(语言名换成 英语(English))', fx.lastSystem.includes('补一个英语(English)的常用叫法') && !fx.lastSystem.includes('日语(日本語)'));
+    // 上限
+    const k4 = '玩偶/ぬいぐるみ/人形/doll';
+    eq('T56.12 key 放宽:4 个别名都留', memMod.normalizePoints([{ k: '物品', t: 'x', key: k4 }])[0].key, k4);
+    check('T56.13 key 总长放宽到 60', memMod.normalizePoints([{ k: '物品', t: 'x', key: ['甲'.repeat(14), '乙'.repeat(14), '丙'.repeat(14), '丁'.repeat(14)].join('/') }])[0].key.length === 59 && memMod.normalizePoints([{ k: '物品', t: 'x', key: ['甲'.repeat(20), '乙'.repeat(20), '丙'.repeat(20), '丁'.repeat(20)].join('/') }])[0].key.split('/').length === 2); // 放不下的别名整个丢掉,不从中间截
+    eq('T56.14 札记关键词最多 9 个', memMod.normalizeKeys(Array.from({ length: 12 }, (_, i) => `词${i}号`)).length, 9);
+    // 别名能命中:锚点筛选、召回、人物选择
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false, recordLang: 'ja', inputLang: 'zh' });
+    fx.keysFn = (grp) => (grp[0].n === 1 ? ['ぬいぐるみ', '玩偶'] : [`词${grp[0].n}号`]);
+    fx.pointsFn = (grp) => (grp[0].n === 1 ? [{ k: '物品', t: 'ぬいぐるみ', key: 'ぬいぐるみ/玩偶', d: '目は刺繍' }] : []);
+    await loadHistory(14); await backfillAll();
+    await recorder.foldNowExclusive(ctxNow());
+    const d = data();
+    S({ injectBudgetRatio: 0.8 });
+    let v = inject.refreshInject(ctxNow());
+    check('T56.15 前置:最近楼层没提到时,物品锚点不注入', !v.includes('ぬいぐるみ'), v.slice(0, 200));
+    chat[chat.length - 2].mes += '她又看了一眼玩偶。';
+    v = inject.refreshInject(ctxNow());
+    check('T56.16 用中文别名提起:锚点筛选命中(物品注入)', v.includes('[物品] ぬいぐるみ'), v.slice(0, 300));
+    check('T56.17 用中文别名提起:召回命中旧记录', inject.injectStats.last.recall.length === 1 && inject.injectStats.last.recall[0].hits.includes('玩偶'), JSON.stringify(inject.injectStats.last.recall));
+    // 人物标题别名
+    const sel = peopleMod.selectPeople(peopleMod.parsePeople('### 田中/老陈\n倾向:沉默'), '', '老陈来了');
+    eq('T56.18 人物标题带「/」别名:用别名能选中', sel.chosen.length, 1);
+    // 面板下拉
+    api.panel.open('settings'); api.panel.renderNow();
+    const sel2 = sroot().querySelector('select[data-set="inputLang"]');
+    check('T56.19 设置页:紧挨「记录语言」,四个选项', !!sel2 && [...sel2.options].map(o => o.textContent).join() === '和记录语言相同,简体中文,日本語,English' && sel2.closest('label').previousElementSibling.querySelector('select[data-set="recordLang"]') !== null, sel2?.outerHTML.slice(0, 200));
+    check('T56.20 说明文字', sel2.closest('label').querySelector('.mn-hint').textContent === '锚点和旧记录靠关键词在最近几楼里匹配。你输入用的语言和记录语言不同时选上,之后新写的札记会给关键词多配一个这种语言的叫法,你用它提起时也能匹配到。已有的记录不会补。');
+    sel2.value = 'en'; sel2.dispatchEvent(new Event('change', { bubbles: true })); await sleep(30);
+    eq('T56.21 选择后存进设置', S({}).inputLang, 'en');
+    api.panel.close();
+});
+
+T('T57 旧数据:没有新字段的存档一切照旧,注入逐字相同(除了 MEMORY_HEADER 后新加的那一句)', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    const d = stateMod.ensureData(ctxNow());
+    d.memory = { sections: { prelude: '前情正文', people: '### 甲\n倾向:沉默\n当前:赶路\n来由:#2 某事 → 变', now: '地点:站台\n在场:甲', timeline: '先到站', open: '约定尚未兑现' }, retired: {}, text: '', tokens: 0, ts: 1 };
+    memMod.rebuildText(d);
+    d.capsules.push({ id: 'o1', fromId: 'a', toId: 'b', rangeHash: 'x', title: '旧标题', text: '旧正文', tokens: 5, folded: false, ts: 1, points: [] });
+    d.capsules.push({ id: 'o2', fromId: 'c', toId: 'd', rangeHash: 'x', title: '', text: '没有标题的旧正文', tokens: 5, folded: false, ts: 2, points: [] });
+    check('T57.0 前置:数据里没有 facts/alerts/date/looks/calls', !('facts' in d) && !('alerts' in d) && d.capsules.every(c => !('date' in c) && !('looks' in c) && !('calls' in c)));
+    const expected = `<mnemosyne_memory>\n${OLD_HEADER}${DATE_SENTENCE}\n\n## 前情\n前情正文\n\n## 人物与关系\n${promptsMod.PEOPLE_HEADER}\n### 甲\n倾向:沉默\n当前:赶路\n来由:#2 某事 → 变\n\n## 当前状态\n地点:站台\n在场:甲\n\n## 时间线\n先到站\n\n## 未结事项\n约定尚未兑现\n\n## 近期记录\n· 旧标题:旧正文\n· 没有标题的旧正文\n</mnemosyne_memory>`;
+    eq('T57.1 注入文本逐字相同', inject.refreshInject(ctxNow()), expected);
+    eq('T57.2 统计里 facts 是 0,其余照旧', inject.injectStats.last.parts.facts, 0);
+    S({ recordLang: 'ja' });
+    const ja = inject.refreshInject(ctxNow());
+    check('T57.3 日语:只多出 header 里新加的句子,其余标签照旧', ja.includes('## これまでのあらすじ') && ja.includes('## 最近の記録') && !ja.includes('〔') && ja.includes('傾向:沉默') && !ja.includes('変わらない事実'), ja);
+    S({ recordLang: 'zh' });
+    // 面板各页都能画、没有报错
+    for (const pg of ['home', 'capsules', 'memory', 'settings']) { api.panel.open(pg); api.panel.renderNow(); }
+    api.panel.open('capsules'); api.panel.renderNow();
+    sroot().querySelector('[data-action="toggle-cap"]').click(); await sleep(20);
+    check('T57.4 旧札记在面板里展开:没有日期行', !sroot().querySelector('.mn-cap-date') && !!sroot().querySelector('.mn-cap-text'));
+    api.panel.goto('home'); api.panel.renderNow();
+    check('T57.5 首页没有提醒组', !sroot().querySelector('.mn-notes-alert'));
+    api.panel.close();
+    // 折叠旧数据不报错、请求里两段材料写(无)
+    await setupCaps(8); S({ autoRecord: false });
+    await recorder.foldNowExclusive(ctxNow());
+    check('T57.6 旧数据照常折叠', !!data().memory && fx.lastMerge.includes('【这批记录里写到的固定外貌】\n(无)'));
+});
+
+T('T58 札记页:展开显示故事内日期、编辑表单里改日期', async () => {
+    await setupCaps(8); S({ autoRecord: false });
+    const cap = data().capsules[data().capsules.length - 1];
+    cap.date = '8月19日';
+    api.panel.open('capsules'); api.panel.renderNow();
+    sroot().querySelector(`[data-action="toggle-cap"][data-id="${cap.id}"]`).click(); await sleep(20);
+    eq('T58.1 展开后在标题附近显示日期', sroot().querySelector('.mn-cap-date')?.textContent, '故事内日期 · 8月19日');
+    sroot().querySelector(`[data-action="edit-cap"][data-id="${cap.id}"]`).click(); await sleep(20);
+    const inp = sroot().querySelector('input[data-edit="date"]');
+    check('T58.2 编辑表单里有单行输入框「故事内日期」', !!inp && inp.value === '8月19日' && inp.closest('label').querySelector('.mn-field-label').textContent === '故事内日期');
+    inp.value = '  8月20日  ';
+    sroot().querySelector(`[data-action="save-cap"][data-id="${cap.id}"]`).click(); await sleep(20);
+    check('T58.3 保存:日期与正文一起存,注入跟着变', cap.date === '8月20日' && ext.last.value.includes('〔8月20日〕'), cap.date);
+    sroot().querySelector(`[data-action="edit-cap"][data-id="${cap.id}"]`).click(); await sleep(20);
+    sroot().querySelector('input[data-edit="date"]').value = '';
+    sroot().querySelector(`[data-action="save-cap"][data-id="${cap.id}"]`).click(); await sleep(20);
+    check('T58.4 清空再保存:date 字段删掉,面板不显示', !('date' in cap) && !ext.last.value.includes('〔') && !sroot().querySelector('.mn-cap-date'));
     api.panel.close();
 });
 

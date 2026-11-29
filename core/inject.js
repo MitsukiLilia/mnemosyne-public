@@ -1,5 +1,5 @@
 // 注入:长期记忆分节 + 筛选后的锚点 + 召回的旧记录 + 未折叠札记,经 setExtensionPrompt 放进提示词(或由 {{mnemosyne}} 宏输出)。
-// 拼装顺序:前情 / 人物与关系 / 当前状态 / 时间线 / 未结事项 / 锚点 / 相关的旧记录 / 近期记录。
+// 拼装顺序:不会变的事实(用户手写,始终注入,不参与预算裁剪) / 前情 / 人物与关系 / 当前状态 / 时间线 / 未结事项 / 锚点 / 相关的旧记录 / 近期记录。
 // 人物与关系只注入在场的和最近提到的;当前状态优先用比长期记忆更新的札记快照;每次构建顺带记一份统计(injectStats.last)。
 // 锚点筛选:伏笔、约定、推测没了结就始终注入;其余类别(含物品的来历与现状)只在 key(任一别名)出现于最近几层正文时注入;key 为空的只在锚点总数不多时注入。
 // 旧记录召回:最近几楼文本里出现了某个已折叠札记的关键词(本地索引,见 recall.js)就把它的原始记录带回;与锚点筛选共用同一份最近文本。
@@ -9,9 +9,9 @@
 
 import { peekData, maxContextSize, isStory, estimateTokens, resolveCapsule } from './state.js';
 import { getSettings, effectiveDepth, effectiveRecordLang } from './settings.js';
-import { MEMORY_HEADER, PEOPLE_HEADER, POINT_KINDS, SECTION_KEYS, SECTION_TITLES, ANCHOR_TITLE, RECALL_TITLE, RECALL_HEADER, EXCERPT_LABEL, localizeInjection } from './prompts.js';
+import { DATE_SAME_DAY, FACTS_HEADER, FACTS_TITLE, MEMORY_HEADER, PEOPLE_HEADER, POINT_KINDS, SECTION_KEYS, SECTION_TITLES, ANCHOR_TITLE, RECALL_TITLE, RECALL_HEADER, EXCERPT_LABEL, localizeInjection } from './prompts.js';
 import { PEOPLE_LIMIT, parsePeople, presentLine, selectPeople } from './people.js';
-import { activeAnchors, anchorLine, asText, keysOf, sectionsFromText } from './memory.js';
+import { activeAnchors, anchorLine, asText, factsOf, keysOf, sectionsFromText } from './memory.js';
 import { selectRecall, excerptOf, buildRecallIndex } from './recall.js';
 import { cleanMessageText } from './purify.js';
 
@@ -19,7 +19,7 @@ export const INJECT_KEY = 'mnemosyne_memory';
 export const MACRO_NAME = 'mnemosyne';
 /** applied:交给酒馆的次数(测试台用);last:上次构建的统计(只放内存,不存档)。 */
 export const injectStats = { applied: 0, last: null };
-export const PART_KEYS = ['prelude', 'people', 'now', 'timeline', 'open', 'anchors', 'recall', 'recent'];
+export const PART_KEYS = ['facts', 'prelude', 'people', 'now', 'timeline', 'open', 'anchors', 'recall', 'recent'];
 
 // 锚点行文本与 token 估值按 point 对象缓存(每次收发消息都会重算注入,不重复估算)
 const lineCache = new WeakMap();
@@ -159,15 +159,24 @@ function recallLines(ctx, data, settings, picks) {
         const { fi, ti } = resolveCapsule(ctx, r.cap);
         const range = fi >= 0 && ti >= fi ? (fi === ti ? `#${fi + 1}` : `#${fi + 1}–${ti + 1}`) : '';
         const ex = excerptsFor(ctx, data, settings, r.cap, fi, ti, r.focus || []);
-        const line = [`· ${range ? range + ' ' : ''}${r.cap.title ? r.cap.title + ':' : ''}${r.cap.text}`, ...ex.map(t => EXCERPT_LABEL + t)].join('\n');
+        const line = [`· ${range ? range + ' ' : ''}${r.cap.date ? `〔${r.cap.date}〕` : ''}${r.cap.title ? r.cap.title + ':' : ''}${r.cap.text}`, ...ex.map(t => EXCERPT_LABEL + t)].join('\n');
         return { id: r.cap.id, range, hits: r.hits, excerpt: ex.reduce((a, t) => a + t.length, 0), line, tok: estimateTokens(line) + 1 };
     });
 }
+
+/** 「不会变的事实」注入块(标题 + 说明 + 逐条);没有事实返回空串。面板估 token 也用它。 */
+export const factsBlockText = (facts) => (facts.length ? `## ${FACTS_TITLE}\n${FACTS_HEADER}\n${facts.map(f => `- ${f}`).join('\n')}` : '');
+
+/** 近期记录行首的日期标记:有日期才有;与最新一则带日期的札记同一天(date 字符串完全相同)的旧札记多写「与当前同一天」。 */
+const dateMark = (date, same) => (date ? `〔${date}${same ? `·${DATE_SAME_DAY}` : ''}〕` : '');
 
 export function buildInjection(ctx, settings) {
     const data = peekData(ctx);
     if (!data) return '';
     const mem = data.memory;
+    const facts = factsOf(data);
+    const factsText = factsBlockText(facts);
+    const factsTok = factsText ? estimateTokens(factsText) : 0;
     const sec = mem ? sectionBlock(mem, Math.floor(Number(settings.timelineInjectLines) || 0)) : null;
     const capNow = latestCapNow(data);
     let caps = data.capsules.filter(c => !c.folded && c.text);
@@ -201,12 +210,12 @@ export function buildInjection(ctx, settings) {
     };
     const secSum = Object.values(secTok).reduce((a, b) => a + b, 0);
     let recall = Number(settings.recallMax) > 0 ? recallLines(ctx, data, settings, selectRecall(data, settings.recallMax, getParts, () => latestUserText(ctx, Number(settings.anchorRecentFloors) || 8))) : [];
-    if (!secSum && !anchors.length && !caps.length && !recall.length) return '';
+    if (!secSum && !factsTok && !anchors.length && !caps.length && !recall.length) return '';
 
     const budget = Math.floor(maxContextSize(ctx) * Math.max(0.01, Number(settings.injectBudgetRatio) || 0.25));
     const aTok = anchors.map(a => lineOf(a).tok);
     const recallHeadTok = estimateTokens(`## ${RECALL_TITLE}\n${RECALL_HEADER}`);
-    let used = secSum + caps.reduce((a, c) => a + (c.tokens || 0), 0) + aTok.reduce((a, b) => a + b, 0)
+    let used = factsTok + secSum + caps.reduce((a, c) => a + (c.tokens || 0), 0) + aTok.reduce((a, b) => a + b, 0)
         + (recall.length ? recallHeadTok + recall.reduce((a, r) => a + r.tok, 0) : 0);
     while (recall.length && used > budget) { used -= recall.pop().tok; if (!recall.length) used -= recallHeadTok; } // 最先丢召回:得分最低的先走
     let drop = 0;
@@ -224,6 +233,7 @@ export function buildInjection(ctx, settings) {
     const body = [];
     for (const k of SECTION_KEYS) if (secParts[k]) body.push(secParts[k]);
     const parts = [`<mnemosyne_memory>`, MEMORY_HEADER];
+    if (factsText) parts.push('', factsText); // 紧跟 MEMORY_HEADER、在所有分节之前;不看关键词、不被预算裁掉
     if (body.length) parts.push('', body.join('\n\n'));
     let anchorTok = 0;
     if (anchors.length) {
@@ -240,11 +250,17 @@ export function buildInjection(ctx, settings) {
     let recentTok = 0;
     if (caps.length) {
         parts.push('', '## 近期记录');
-        for (const c of caps) { parts.push(`· ${c.title ? c.title + ':' : ''}${c.text}`); recentTok += c.tokens || 0; }
+        let latestAt = -1; // 最新一则带日期的札记;它的日期记为 D,只做字符串相等,不解析日期
+        for (let i = caps.length - 1; i >= 0 && latestAt < 0; i--) if (caps[i].date) latestAt = i;
+        caps.forEach((c, i) => {
+            const mark = dateMark(c.date, latestAt >= 0 && i !== latestAt && c.date === caps[latestAt].date);
+            parts.push(`· ${mark}${c.title ? c.title + ':' : ''}${c.text}`);
+            recentTok += (c.tokens || 0) + (mark ? estimateTokens(mark) + 1 : 0);
+        });
     }
     parts.push('</mnemosyne_memory>');
 
-    const stat = { prelude: secTok.prelude, people: secTok.people, now: secTok.now, timeline: secTok.timeline, open: secTok.open, anchors: anchorTok, recall: recallTok, recent: recentTok };
+    const stat = { facts: factsTok, prelude: secTok.prelude, people: secTok.people, now: secTok.now, timeline: secTok.timeline, open: secTok.open, anchors: anchorTok, recall: recallTok, recent: recentTok };
     injectStats.last = {
         ts: Date.now(), tokens: Object.values(stat).reduce((a, b) => a + b, 0), parts: stat,
         peopleIn, peopleOut, anchorsIn: anchors.map(a => a.id), anchorsOut: rejected,

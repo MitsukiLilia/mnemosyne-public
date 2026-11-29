@@ -1,5 +1,5 @@
-import { langNote } from './prompts.js';
-import { effectiveRecordLang } from './settings.js';
+import { aliasNote, langNote } from './prompts.js';
+import { effectiveInputLang, effectiveRecordLang } from './settings.js';
 import { pushNotice } from './bus.js';
 
 // 模型调用:独立 API > 指定 Connection Profile > 酒馆当前连接(裸调用)。
@@ -218,7 +218,8 @@ async function sendOnce(ctx, systemPrompt, userContent, { profileId, customApi }
  * 解析失败是因为输出被截断时不重试:同样的请求再发一遍只会断在同一个地方,白花一次大请求。
  */
 export async function generateJson(ctx, systemPrompt, userContent, opts) {
-    const sys = systemPrompt + langNote(opts?.lang);
+    // 关键词别名只给札记提示词和折叠合并提示词(opts.alias = 'capsule' | 'fold'),放在语言说明之后
+    const sys = systemPrompt + langNote(opts?.lang) + aliasNote(opts?.alias, opts?.inputLang);
     for (let i = 0; i < 2; i++) {
         const raw = await callLLM(ctx, sys, userContent, opts);
         const parsed = parseLenientJson(raw);
@@ -236,10 +237,10 @@ export async function generateText(ctx, systemPrompt, userContent, opts) {
     return s;
 }
 
-/** 从设置里取模型连接选项。记录语言按当前预设现取(见 settings.js 的 effectiveRecordLang),所以要 ctx。 */
+/** 从设置里取模型连接选项。记录语言按当前预设现取;输入语言只有和记录语言不同才带上(见 settings.js 的 effectiveRecordLang),所以要 ctx。 */
 export function llmOptsFrom(ctx, settings) {
     return {
         profileId: settings.profileId || null, customApi: settings.customApi,
-        lang: effectiveRecordLang(ctx, settings), maxOutputTokens: normalizeMaxTokens(settings.maxOutputTokens),
+        lang: effectiveRecordLang(ctx, settings), inputLang: effectiveInputLang(ctx, settings), maxOutputTokens: normalizeMaxTokens(settings.maxOutputTokens),
     };
 }

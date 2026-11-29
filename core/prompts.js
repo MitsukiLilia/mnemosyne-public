@@ -9,6 +9,7 @@ export const POINT_KINDS = ['台词', '物品', '数字', '称呼', '约定', '�
 /** 札记提示词。n = 每则札记最多收几条必留点。 */
 export function capsulePrompt(n) {
     return `你是一名剧情记录员。下面按时间顺序给出若干「轮」对话(每轮由用户的发言与角色的回复组成,带轮号),请为它们写剧情记录。
+若用户消息开头附有「不会变的事实」「上一段记录结束时」「已记下的固定信息」,它们是供你参照的材料,不是要记录的对话。
 
 记录要求:
 1. 如实记录剧情事实:不评判、不删减、不美化、不说教;只写原文中发生过的事,不推测、不补充原文没有的内容。
@@ -22,7 +23,8 @@ export function capsulePrompt(n) {
    类别固定为下面七种之一(k 字段):
    - 台词:主要人物之间表露心意、立场或关系的话,以后可能被回想起来的,逐字照抄原文,不改写;每个说话人在一条记录里最多 1 句。
    - 物品:物品的归属与易手(谁给了谁、谁拿走了、谁弄丢了、谁弄坏了);对主要人物有长期意义的物件(信物、礼物、会一直留在身边的东西)第一次出现时也收。
-     物品类可以多一个 d 字段,写原文里关于这件东西的来历、外形、寓意或说法,尽量用原文词句,80 字以内;
+     物品类可以多一个 d 字段:优先写这件东西固定的外观(颜色、材质、形状、数量、上面的字或图案),其次才是来历和寓意,尽量用原文词句,100 字以内;
+     这件东西已经出现过、这一段才写到它的外观时,也可以为它记一条带 d 的物品必留点;
      原文没写的不补、不推测象征意义,没有就不给 d。
    - 数字:跟主要人物长期相关的金额、日期、次数、年龄、编号等具体数值。
    - 称呼:称呼的变化(谁开始改口怎么叫谁)。
@@ -35,13 +37,37 @@ export function capsulePrompt(n) {
    若用户消息末尾附有「易漏线索」,那只是本地挑出的参考片段,不是清单,不必逐条采用。
 
 7. shifts:本段里状态发生变化的人物,每人一条 {"who":"人名","t":"从甲到乙,因为什么"},甲乙是变化前后的态度、目标或打算;没有变化就输出空数组,最多 4 条,不要为凑数硬写。
-8. now:本段结束时的现场快照,几行文字,约 150 字以内:当前地点、故事内时间、在场人物、正在进行的事、悬而未决的焦点。时间只能来自原文明写的说法,不许推算;写不出就留空字符串。
+8. now:本段结束时的现场快照,几行文字,约 150 字以内:当前地点、故事内时间、在场人物、正在进行的事、悬而未决的焦点。时间那一行写日期和时刻,日期要与 date 字段一致。
 9. keys:3～6 个原样词,用来日后在剧情里重新提到这一段时把它找回来:
    这一段特有的地名、物件名、事件里的专有说法、次要人物名。
    不要写几乎每轮都会出现的主要人物名和常用称呼。照原文写,拿不准就少写。
+10. date 与 dateSaid:date 是这条记录结束时的故事内日期,只写日期本身(如「8月19日」「星历300年3月2日」「第三天」),20 字以内;判断不了就给空字符串。按下面几条定:
+   - 这一段原文(包括每楼的摘要块)写明了日期:照原文记。
+   - 原文没写日期:从用户消息里「上一段记录结束时」的日期接着算。原文写明了间隔(「三天后」「次日早晨」)就加上间隔;原文没有写过夜、换日,就是同一天,照抄上一段的日期。楼层数、轮数不代表天数。
+   - 上一段也没有日期、原文也没写:date 留空,不要编。
+   - 回忆、梦境、转述里出现的日期是过去的事,不是这一段的日期。
+   - 这一段原文写的日期比上一段记录的日期更早(且不是回忆):date 仍然沿用上一段的日期接着算,不要改用更早的那个;同时在 dateSaid 里照原文写出原文的那个日期。没有这种情况时 dateSaid 给空字符串。
+11. looks 与 calls:
+   looks:这一段原文里写到了的人物固定外貌,每人一条 {"who":"人名","t":"……"},最多 3 条,t 60 字以内,尽量用原文词句。
+   - 只收不会随剧情改变的体貌:瞳色、发色、身高体格、伤疤、残疾、胎记这一类。
+   - 不收会变的:穿着、发型的临时打理、沾了泥、受了新伤、表情、情绪。
+   - 不限于首次出场:后来才揭露的固定特征(摘下兜帽才看到的旧伤)同样收。
+   - 原文没写就给空数组,不要推测。
+   calls:这一段原文里实际出现的、主要人物之间的称呼,{"who":"说话人","to":"被称呼的人","as":"称呼原文","changed":false},最多 4 条。
+   - 只收当面称呼或固定的指称,照原文写。
+   - changed:只有原文明确写出改口这件事(约好以后这么叫、被要求改口、叙述里写了「从此改口叫……」)才给 true;偶尔叫了一次、开玩笑学别人叫、口误,都是 false。
+   - 没有就给空数组。
+12. 核对:若用户消息里附有「不会变的事实(用户确认)」,这些是用户亲自确认的事实。原文里若有与之不一致的写法,记录时照事实写,不要把原文的说法记成事实,也不要在记录里加「已确认」之类的说明;并按第 13 条把这处不一致报出来。
+   数字、约定、称呼这类可能变化的内容,写进记录前对照上一段的现场和这一段的前后文核对一遍,原文前后说法不一时以更具体、更靠后的为准。
+13. conflicts:对照「不会变的事实」和用户消息里的「已记下的固定信息」,把前后不一致的地方报出来。这是与 capsules 并列的顶层字段:[{"round":轮号,"src":"fact","about":"人或物的名字","was":"已记下的说法","now":"这一段原文的说法"}],最多 5 条,没有就给空数组。
+   - src:与「不会变的事实」矛盾写 "fact",与「已记下的固定信息」矛盾写 "record"。
+   - 只报固定不变的东西前后不一致:原文对某个人的固定外貌、某件已有物品的固定外观的写法,与「不会变的事实」或「已记下的固定信息」矛盾。
+   - 不报:本来就会变的(位置、归属、数量的增减、穿着、称呼、关系、数字、约定);原文写明了改变过程的(被火熏黑了、换了一艘船、故意乔装);只是详略不同、没有矛盾的;另一件同名的东西。
+   - 拿不准不报,宁可漏报。
+   - was、now 各 60 字以内,now 尽量用原文词句。
 
 输出:只输出一个 JSON 对象,不要解释,不要代码围栏。每一轮都必须恰好被一条记录覆盖,不遗漏、不重复:
-{"capsules":[{"rounds":[1],"title":"……","text":"……","points":[{"k":"物品","t":"……","key":"……/……","d":"……"},{"k":"约定","t":"……","key":"……"}],"shifts":[{"who":"……","t":"……"}],"now":"……","keys":["……","……"]}]}`;
+{"capsules":[{"rounds":[1],"title":"……","text":"……","date":"……","dateSaid":"","points":[{"k":"物品","t":"……","key":"……/……","d":"……"},{"k":"约定","t":"……","key":"……"}],"shifts":[{"who":"……","t":"……"}],"now":"……","looks":[{"who":"……","t":"……"}],"calls":[{"who":"……","to":"……","as":"……","changed":false}],"keys":["……","……"]}],"conflicts":[{"round":1,"src":"fact","about":"……","was":"……","now":"……"}]}`;
 }
 
 /** 撤下锚点的判断规则:折叠与「整理锚点」两个提示词共用。itemTail = 物品「不撤」后面的补充说法;proofNote = 推测被证实时额外要做的事(整理锚点时没有)。 */
@@ -55,7 +81,7 @@ export const anchorRetireRules = (itemTail = '', proofNote = '') => `- 约定:�
 - 随事件结束:只属于某个已经结束的独立事件、主要人物以后不会再提的物品、数字、台词,撤下,result 写「随事件结束」;每条锚点末尾括注了它出自哪几楼、哪条记录,对照时间线判断那件事是否已经结束;事件还没结束,或者它已经成了主要人物之间的话题,不撤。
 - 重复:同一件事被记了不止一条(例如同一个约定被重申、同一个数字在不同类别里各记一次),保留信息最全或最新的一条,其余撤下,result 写「重复」。`;
 
-export const PROMPT_FOLD_MERGE = `你是一名剧情记忆整理员。给你若干份材料:①当前长期记忆的各分节(可能为空;前情一节只给已有前情的结尾);②现有「锚点」列表(每条带方括号 id);③一批较早的剧情记录(按时间顺序,每条前括注楼层范围,如 #3–8);④这批记录里的人物变化(shifts,可能没有);⑤个别记录的原文线索(可能没有);⑥这批记录带来的新锚点(同样带 id)。请把它们合并成新的长期记忆。
+export const PROMPT_FOLD_MERGE = `你是一名剧情记忆整理员。给你若干份材料:①当前长期记忆的各分节(可能为空;前情一节只给已有前情的结尾);②现有「锚点」列表(每条带方括号 id);③一批较早的剧情记录(按时间顺序,每条前括注楼层范围,如 #3–8,有日期的再带〔日期〕);④这批记录里的人物变化(shifts,可能没有);⑤个别记录的原文线索(可能没有);⑥这批记录带来的新锚点(同样带 id);⑦这批记录里写到的固定外貌与出现的称呼(可能没有);⑧不会变的事实(用户确认,可能没有)。请把它们合并成新的长期记忆。
 
 长期记忆固定分五节:
 - prelude(本篇前情):只为这批新记录写一段连贯的叙事,接在已有前情之后。
@@ -67,9 +93,11 @@ export const PROMPT_FOLD_MERGE = `你是一名剧情记忆整理员。给你若�
   倾向:在……时倾向……,但……除外(可以写「对某人」)
   当前:此刻仍然生效的目标、顾虑、承诺、对某人的态度
   来由:#楼层 什么事 → 从甲变成乙;#楼层 ……(最近 2–3 次)
-  只用文字描述,不写好感度之类的数值。
-- now(当前状态):当前的地点、故事内的时间、在场人物、正在进行的事,几行就够。时间只能来自原文明确写出的说法,不许自己推算、不许编造。
-- timeline(时间线):按时间顺序的要点,每行一条,带 #楼层。原文有明确的时间说法就保留原文的说法,没有就不要编造。时间线是骨架不是复述:每行一句话,只写节点(什么时候、发生了什么转折),细节交给前情和锚点。总数不超过 30 行;超过时,把最早的若干条合并成按阶段概括的一行(如「#起–止 这一阶段的主线」),越早的越概括,最近的保持逐条。
+  特征:外表上固定的东西(瞳色、发色、体格、伤疤、残疾等),只写原文写到过的
+  称呼:叫某人「……」;某人叫他「……」(只写主要人物之间的)
+  没有内容的行不写。只用文字描述,不写好感度之类的数值。
+- now(当前状态):当前的地点、故事内的时间、在场人物、正在进行的事,几行就够。故事内的时间以最新一条记录的日期为准。
+- timeline(时间线):按时间顺序的要点,每行一条,带 #楼层。记录带了日期的,时间线对应那行在 #楼层 后面写上该日期(如「#3–8 8月19日 ……」);记录没带日期的不要自己补。时间线是骨架不是复述:每行一句话,只写节点(什么时候、发生了什么转折),细节交给前情和锚点。总数不超过 30 行;超过时,把最早的若干条合并成按阶段概括的一行(如「#起–止 这一阶段的主线」,有日期的写起止日期),越早的越概括,最近的保持逐条。
 - open(未结事项):尚未解决的矛盾、悬念、待办,每行一条;已经解决的从中移除。锚点里已有的伏笔、约定不要在这里重复。
 
 人物更新规则:
@@ -81,6 +109,9 @@ e. 「当前」每次都要清理已经结束的内容。
 f. 角色本来的核心性格不写;只有剧情里多次独立事件明显改变了它,才在倾向里体现。
 g. 不写数值。
 h. 材料④是各记录自带的人物变化,当作证据使用;材料里没有 shifts 时,从记录正文里自己判断。
+i. 特征只增不改:材料⑦里写到新的固定外貌就补进「特征」;与已有的特征矛盾时,保留已有的,不要改(不一致由用户裁决)。穿着、临时状态不写进特征。
+j. 称呼:这个人对某人还没有记过称呼时,按材料⑦补上;已经记过的,只有材料⑦里标了「明确改口」才改成新的,否则保持原样。
+k. 特征、称呼这两行不受 b 条限制(它们是固定信息,不是单次事件)。
 
 锚点由系统保管,你不需要改写、也不需要在正文里复述它们。你只需要判断哪些锚点已经「了结」或「过期」,通过 resolved 把它们撤下,并写一句结果:
 ${anchorRetireRules(',改写它的现状(见下面的 items)', ',并把这件事实写进 timeline')}
@@ -96,8 +127,9 @@ ${anchorRetireRules(',改写它的现状(见下面的 items)', ',并把这件事
 1. 旧记忆里仍然有效的事实要保留;新记录与旧记忆冲突时以新记录为准。
 2. 如实记录,不评判、不美化、不删减关键事实,不添加材料里没有的内容。
 3. 人名、称呼、地名、专有名词一律照原文写法。
+4. 若材料⑧附有「不会变的事实(用户确认)」:这些是用户亲自确认的事实,各分节的内容不得与之矛盾。事实由系统另行保管并单独交给写作模型,不要把它们抄进人物的「特征」或其他分节。
 
-补充必留点:材料⑤列出的记录没有必留点,请从它的摘要和线索里挑出以后还会用到的细节(标准同记录阶段:只收跟主线有关的,只在单个事件里起作用的不收),通过 newPoints 输出 {"cap":记录序号,"k":类别,"t":"一句短条","key":"原样关键词","d":"物品才有,可省略"}。类别同锚点的七种;台词必须从该记录的线索里原样截取,不得改写或自拟;物品的 d 只能取自该记录的线索,线索里没写就不给;没有值得留的就给空数组,宁缺毋滥。
+补充必留点:材料⑤列出的记录没有必留点,请从它的摘要和线索里挑出以后还会用到的细节(标准同记录阶段:只收跟主线有关的,只在单个事件里起作用的不收),通过 newPoints 输出 {"cap":记录序号,"k":类别,"t":"一句短条","key":"原样关键词","d":"物品才有,可省略"}。类别同锚点的七种;台词必须从该记录的线索里原样截取,不得改写或自拟;物品的 d 优先写这件东西固定的外观(颜色、材质、形状、数量、上面的字或图案),其次才是来历和寓意,尽量用原文词句,100 字以内,只能取自该记录的线索,线索里没写就不给;没有值得留的就给空数组,宁缺毋滥。
 
 输出:只输出一个 JSON 对象,不要解释,不要代码围栏;前五个字段都是字符串,人物/当前状态/时间线/未结事项内部用换行分条;没有要撤下的、没有要改的物品、没有要补的就给空数组:
 {"prelude":"……","people":"……","now":"……","timeline":"……","open":"……","resolved":[{"id":"……","result":"……"}],"items":[{"id":"……","now":"……","at":1,"merge":["……"]}],"newPoints":[{"cap":1,"k":"台词","t":"……","key":"……"}]}`;
@@ -143,14 +175,22 @@ export const RECALL_HEADER = '以下是与眼下剧情相关的较早记录,保�
 /** 召回的旧记录后面附的原文摘录,每条一行,行首是这个标签。 */
 export const EXCERPT_LABEL = '  当时的原文:';
 
-export const MEMORY_HEADER = '以下是此前剧情的记忆(长期记忆与近期记录),按时间顺序,仅供参照,不要在回复中复述或提及这份记忆本身。';
+export const DATE_NOTE = '提到「多久以前」时,用当前状态的日期与记录上的日期相减,不要凭印象;楼层数不等于天数,记录上标着同一天的事就是同一天发生的。';
+export const MEMORY_HEADER = '以下是此前剧情的记忆(长期记忆与近期记录),按时间顺序,仅供参照,不要在回复中复述或提及这份记忆本身。' + DATE_NOTE;
+
+/** 用户自己写的「不会变的事实」:注入时放在 MEMORY_HEADER 之后、所有分节之前。 */
+export const FACTS_TITLE = '不会变的事实';
+export const FACTS_HEADER = '以下各条由用户亲自确认,不随剧情改变。下文的记忆或正文里若有与之不一致的说法,以这里为准。';
+/** 记录与折叠时放进用户消息的事实块标题。 */
+export const FACTS_PROMPT_LABEL = '【不会变的事实(用户确认)】';
+export const DATE_SAME_DAY = '与当前同一天';
 
 // ── 记录语言 ──
 // 提示词本身始终是中文;记录语言选日语或英语时,在系统提示词末尾追加一段,让模型用那种语言书写自由内容。
 // 程序靠它们识别结构的固定标签(字段名、类别名、人物块行首)不换,注入给主模型时再由 localizeInjection 换成对应语言的写法。
-const FIXED_LABELS_NOTE = '以下是程序识别用的固定标签,照原样写,不要翻译:JSON 的字段名;k 的七个类别名(台词、物品、数字、称呼、约定、伏笔、推测);人物块的「### 名字」标题与行首的「倾向:」「当前:」「来由:」;「#楼层」的写法;现场快照里列出在场人物的那一行以「在场:」开头。';
+const FIXED_LABELS_NOTE = '以下是程序识别用的固定标签,照原样写,不要翻译:JSON 的字段名和 src 的两个取值(fact、record);k 的七个类别名(台词、物品、数字、称呼、约定、伏笔、推测);人物块的「### 名字」标题与行首的「倾向:」「当前:」「来由:」「特征:」「称呼:」;「#楼层」的写法;现场快照里列出在场人物的那一行以「在场:」开头。';
 const freeTextNote = (langName) => `
-语言:凡是由你自由书写的内容,一律用${langName}写:标题、记录正文、必留点的短条与来历、现场快照、人物变化、各分节的正文、撤下锚点时写的结果,都是。从原文照抄的部分(台词、专有名词、关键词)保持原文,一个字都不改。
+语言:凡是由你自由书写的内容,一律用${langName}写:标题、记录正文、必留点的短条与来历、现场快照、故事内日期、固定外貌与称呼的描述、不一致提醒里的说法、人物变化、各分节的正文、撤下锚点时写的结果,都是。从原文照抄的部分(台词、专有名词、关键词)保持原文,一个字都不改。
 ${FIXED_LABELS_NOTE}`;
 const LANG_NOTES = {
     ja: freeTextNote('日语(日本語)'),
@@ -159,43 +199,63 @@ const LANG_NOTES = {
 /** 追加在系统提示词末尾的语言说明;默认(中文)为空串。 */
 export const langNote = (lang) => LANG_NOTES[lang] || '';
 
+// ── 关键词别名:输入语言和记录语言不同时,让模型给关键词多配一个输入语言的叫法 ──
+const LANG_NAMES = { zh: '简体中文', ja: '日语(日本語)', en: '英语(English)' };
+export const langName = (lang) => LANG_NAMES[lang] || '';
+const ALIAS_NOTES = {
+    capsule: (n) => `
+关键词别名:points 的 key 和 keys 里的每个词,除了原文写法之外,再用「/」(key)或另起一项(keys)补一个${n}的常用叫法,方便用户用${n}提起时匹配。人名、地名这类专名按${n}里通行的写法(没有通行写法就不补)。别名只用于匹配,记录正文仍照原文。`,
+    fold: (n) => `
+人物块标题写成「### 原文名字/${n}写法」,方便匹配;newPoints 的 key 同样补一个${n}的别名。`,
+};
+/** kind = 'capsule' | 'fold';inputLang 为空(没有生效)返回空串。放在 langNote 之后。 */
+export const aliasNote = (kind, inputLang) => (inputLang && ALIAS_NOTES[kind] ? ALIAS_NOTES[kind](langName(inputLang)) : '');
+
 // 注入标签的各语言写法。titles/kinds 的键是存档里的中文标签;headers 与三句中文说明一一对应。
 const LOCALES = {
     ja: {
         titles: {
             '前情': 'これまでのあらすじ', '人物与关系': '人物と関係', '当前状态': '現在の状況', '时间线': '時系列',
             '未结事项': '未解決の事項', '锚点': '覚えておく要点', '相关的旧记录': '関連する過去の記録', '近期记录': '最近の記録',
+            [FACTS_TITLE]: '変わらない事実',
         },
         recentNote: (n) => `(直近 ${n} 件。それ以前はあらすじを参照)`,
         kinds: { '台词': '台詞', '物品': '物品', '数字': '数字', '称呼': '呼び方', '约定': '約束', '伏笔': '伏線', '推测': '推測' },
         headers: [
-            [MEMORY_HEADER, 'これまでの物語の記憶(長期記憶と最近の記録)を時系列で示す。参照用であり、返答の中でこの記憶そのものを繰り返したり、言及したりしないこと。'],
+            [MEMORY_HEADER, 'これまでの物語の記憶(長期記憶と最近の記録)を時系列で示す。参照用であり、返答の中でこの記憶そのものを繰り返したり、言及したりしないこと。「どれくらい前」に触れるときは、現在の状況の日付と記録に記された日付の差から数え、印象で決めないこと。メッセージの数は日数ではなく、記録に同じ日と記された出来事は同じ日に起きたことである。'],
+            [FACTS_HEADER, '以下の各項目はユーザー本人が確認したもので、物語が進んでも変わらない。以降の記憶や本文にこれと食い違う記述があれば、ここを優先すること。'],
             [PEOPLE_HEADER, '以下は人物たちの今の向きを示す。行動の一貫性を保つために使い、復唱しない。変化の理由を本文で説明しない。古い状態が今も続いているとは限らず、新しく起きたことを優先する。'],
             [RECALL_HEADER, '以下は今の展開に関わる過去の記録で、当時の細部を残している。思い出すための参考であり、復唱しない。'],
             [EXCERPT_LABEL, '  当時の本文:'],
         ],
         origin: '｜由来:', itemNow: '｜現状:', unconfirmed: '（未確認）',
-        lean: '傾向$1', current: '現在$1', cause: '経緯$1', present: 'その場にいる人物$1',
+        lean: '傾向$1', current: '現在$1', cause: '経緯$1', present: 'その場にいる人物$1', looks: '特徴$1', calls: '呼び方$1',
+        sameDay: '現在と同じ日',
     },
     en: {
         titles: {
             '前情': 'Story So Far', '人物与关系': 'Characters and Relationships', '当前状态': 'Current State', '时间线': 'Timeline',
             '未结事项': 'Open Threads', '锚点': 'Details to Remember', '相关的旧记录': 'Related Earlier Records', '近期记录': 'Recent Records',
+            [FACTS_TITLE]: 'Fixed Facts',
         },
         recentNote: (n) => ` (latest ${n} entries; earlier ones are covered in Story So Far)`,
         kinds: { '台词': 'Line', '物品': 'Item', '数字': 'Number', '称呼': 'Form of address', '约定': 'Promise', '伏笔': 'Foreshadowing', '推测': 'Speculation' },
         headers: [
-            [MEMORY_HEADER, 'Below is the memory of the story so far (long-term memory and recent records), in chronological order. It is for reference only; do not repeat it or mention the memory itself in your reply.'],
+            [MEMORY_HEADER, 'Below is the memory of the story so far (long-term memory and recent records), in chronological order. It is for reference only; do not repeat it or mention the memory itself in your reply. When something is described as "how long ago", subtract the date on the record from the date in the current state; do not go by impression. The number of messages is not a number of days, and events marked with the same date on the records happened on the same day.'],
+            [FACTS_HEADER, 'Each item below was confirmed by the user in person and does not change with the story. If the memory or text below says anything that conflicts with it, this takes precedence.'],
             [PEOPLE_HEADER, 'Below is where each character is currently heading, to keep their behavior consistent. Do not repeat it, and do not explain the reasons for a change in the prose. An older state may no longer hold; what happened most recently takes precedence.'],
             [RECALL_HEADER, 'Below are earlier records related to the current scene, kept with their original details. They are for recollection only; do not repeat them.'],
             [EXCERPT_LABEL, '  Original text: '],
         ],
         origin: ' | Origin: ', itemNow: ' | Now: ', unconfirmed: ' (unconfirmed)',
-        lean: 'Tendency: ', current: 'Currently: ', cause: 'Reason: ', present: 'Present: ',
+        lean: 'Tendency: ', current: 'Currently: ', cause: 'Reason: ', present: 'Present: ', looks: 'Features: ', calls: 'Forms of address: ',
+        sameDay: 'same day as now', // 日期标记用方括号,日期文字本身不翻译
         eatSpace: true, // 英语标签自带冒号后的空格,原文冒号后的空白要吃掉
     },
 };
 const TITLE_RE = new RegExp(`^## (${Object.keys(LOCALES.ja.titles).join('|')})(?:\\(最近 (\\d+) 条,更早的见前情\\))?$`, 'gm');
+// 近期记录、召回记录行首的日期标记:`· 〔8月19日〕` 或 `· #3–8 〔8月19日·与当前同一天〕`。只认「· 」开头的行,记录正文里的〔〕不动
+const DATE_MARK_RE = new RegExp(`^(· (?:#\\d+(?:–\\d+)? )?)〔([^〕\\n]*?)(·${DATE_SAME_DAY})?〕`, 'gm');
 const KIND_RE = new RegExp(`^\\[(${Object.keys(LOCALES.ja.kinds).join('|')})\\] `, 'gm');
 
 /**
@@ -213,5 +273,10 @@ export function localizeInjection(text, lang) {
         .replace(KIND_RE, (m, k) => `[${L.kinds[k]}] `)
         .replace(/｜来历:/g, L.origin).replace(/｜现状:/g, L.itemNow).replace(/（未证实）$/gm, L.unconfirmed)
         .replace(label('倾向'), L.lean).replace(label('当前'), L.current).replace(label('来由'), L.cause)
+        .replace(label('特征'), L.looks).replace(label('称呼'), L.calls)
+        .replace(DATE_MARK_RE, (m, head, date, same) => {
+            const text = same ? `${date}${L.eatSpace ? ' · ' : '·'}${L.sameDay}` : date;
+            return L.eatSpace ? `${head}[${text}] ` : `${head}〔${text}〕`;
+        })
         .replace(label('在[场場](?:人物|人员)?'), L.present);
 }

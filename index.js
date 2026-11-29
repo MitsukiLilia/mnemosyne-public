@@ -11,11 +11,12 @@ import * as fold from './core/fold.js';
 import * as hide from './core/hide.js';
 import * as inject from './core/inject.js';
 import { status, emitChange, pushNotice, subscribe } from './core/bus.js';
+import { alertsOf } from './core/memory.js';
 import { createPanel } from './ui/panel.js';
 import { ICON_MENU } from './ui/icons.js';
 
 // 自报家门:排查「更新了却在跑旧码」时,控制台比对版本号即知真伪。
-export const MNEMO_VERSION = '0.5.8';
+export const MNEMO_VERSION = '0.6.0';
 globalThis.__MNEMO_VERSION = MNEMO_VERSION;
 console.info(`[Mnemosyne] v${MNEMO_VERSION} 已加载`);
 
@@ -151,9 +152,11 @@ function ensureFab() {
     fab.addEventListener('pointercancel', () => { drag = null; });
 }
 
-/** 悬浮球角标:有记录失败或折叠失败时亮一个小圆点(面板关着也看得到)。订阅 bus,只切一个 class。 */
+/** 悬浮球角标:有记录失败、折叠失败或未处理的不一致提醒时亮一个小圆点(面板关着也看得到)。订阅 bus,只切一个 class。 */
 function syncFabAlert() {
-    fab?.classList.toggle('mn-alert', !!(status.error || status.foldError));
+    let pending = false;
+    try { pending = alertsOf(peekData(getCtx())).length > 0; } catch { /* 取不到聊天时当没有 */ }
+    fab?.classList.toggle('mn-alert', !!(status.error || status.foldError || pending));
 }
 
 let wasEnabled = null;

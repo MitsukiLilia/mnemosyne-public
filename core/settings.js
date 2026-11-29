@@ -24,6 +24,7 @@ export const DEFAULT_SETTINGS = {
     injectWarnTokens: 12000, // 上次注入超过它,首页的注入卡片标黄
     excludeTags: '',
     recordLang: 'zh',        // 记录语言:'zh' 简体中文 / 'ja' 日语 / 'en' 英语(正文是日语、英语时用;记录和注入的标签都跟着换)。也是「上次选的语言」,没单独记过的预设沿用它
+    inputLang: '',           // 我输入用的语言:'' = 和记录语言相同;'zh' | 'ja' | 'en' 时,新写的札记给关键词多配一个这种语言的叫法
     presetLang: {},          // { <预设名>: 'zh' | 'ja' | 'en' }:记录语言按预设各记一份
     maxOutputTokens: 65500,  // 单次输出上限(max_tokens);模型的思考也算在内,带思考的模型折叠长记忆时需要比较大的额度
     profileId: '',
@@ -62,6 +63,12 @@ export function effectiveRecordLang(ctx, s) {
     const name = currentPresetName(ctx);
     const own = name && s.presetLang && Object.prototype.hasOwnProperty.call(s.presetLang, name) ? s.presetLang[name] : '';
     return RECORD_LANGS.includes(own) ? own : (s.recordLang || 'zh');
+}
+
+/** 生效的输入语言:设置里选了、且和生效的记录语言不同才算;否则空串(不追加别名要求)。 */
+export function effectiveInputLang(ctx, s) {
+    const lang = RECORD_LANGS.includes(s.inputLang) ? s.inputLang : '';
+    return lang && lang !== effectiveRecordLang(ctx, s) ? lang : '';
 }
 
 export function saveSettings(ctx) {

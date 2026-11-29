@@ -220,6 +220,13 @@
 .mn-note small { display: block; color: var(--text2); font-size: 11.5px; }
 .mn-note-ico svg { width: 16px; height: 16px; margin-top: 3px; color: var(--accent-strong); }
 .mn-note-err { border-left-color: var(--danger); }
+/* 不一致提醒:不是故障,用主色而不是 danger 色 */
+.mn-note-alert { border-left-color: var(--accent-strong); padding-top: 8px; padding-bottom: 8px; }
+.mn-note-alert p { overflow-wrap: anywhere; }
+.mn-note-alert small { margin-top: 2px; }
+.mn-links-wrap { flex-wrap: wrap; gap: 0 16px; margin: 2px 0 4px; }
+.mn-note .mn-links-wrap .mn-link { min-height: 36px; }
+.mn-alerts-more { margin-left: 8px; }
 .mn-note-err .mn-note-ico svg, .mn-note-err b { color: var(--danger); }
 .mn-links { display: flex; justify-content: center; margin-top: 2px; }
 .mn-link { border: 0; background: transparent; color: var(--accent-strong); font-size: 14px; min-height: 40px; padding: 0 12px; display: flex; align-items: center; gap: 6px; text-decoration: underline; text-underline-offset: 3px; }
@@ -232,6 +239,15 @@
 .mn-linkbtn { flex: none; border: 0; background: transparent; color: var(--accent-strong); font-size: 13px; padding: 4px 6px; min-height: 32px; text-decoration: underline; text-underline-offset: 3px; display: inline-flex; align-items: center; }
 .mn-linkbtn svg { width: 20px; height: 20px; }
 .mn-edit-link { text-decoration: none; min-width: 40px; min-height: 40px; justify-content: center; }
+
+/* 不会变的事实 */
+.mn-facts { scroll-margin-top: 22px; } /* 钉过来时滚到这一块,标题不被页头的蕾丝边压住 */
+.mn-sec-h .mn-facts-edit { flex: none; margin-right: -6px; }
+.mn-facts .mn-hint { margin: 0 0 8px; }
+.mn-facts-hint { color: var(--accent-strong); }
+.mn-facts .mn-textarea { margin-top: 4px; }
+.mn-cap-date { margin: 2px 0 0; font-size: 12.5px; color: var(--accent-strong); }
+.mn-mini-pin { margin-right: -2px; }
 
 /* 按钮:细边框 */
 .mn-btn {
@@ -382,8 +398,9 @@
 .mn-inj-line { font-size: 13.5px; padding: 3px 0; overflow-wrap: anywhere; color: var(--text); }
 .mn-inj-why { display: block; }
 .mn-inj-line b { color: var(--accent-strong); font-weight: 600; margin-right: 4px; }
-.mn-root[data-theme="day"] { --s1: #4F76AD; --s2: #C9788F; --s3: #7FA3CF; --s4: #8E9BB5; --s5: #B9C6D8; --s6: #3E4A63; --s7: #D9A7B5; --s8: #A9B8D0; }
-.mn-root[data-theme="night"] { --s1: #F2B6C6; --s2: #C9788F; --s3: #E8A6B8; --s4: #8F7A83; --s5: #BFA9B2; --s6: #FFFFFF; --s7: #7A5560; --s8: #9B8590; }
+.mn-root[data-theme="day"] { --s1: #4F76AD; --s2: #C9788F; --s3: #7FA3CF; --s4: #8E9BB5; --s5: #B9C6D8; --s6: #3E4A63; --s7: #D9A7B5; --s8: #A9B8D0; --s9: #8A6D3B; }
+.mn-root[data-theme="night"] { --s1: #F2B6C6; --s2: #C9788F; --s3: #E8A6B8; --s4: #8F7A83; --s5: #BFA9B2; --s6: #FFFFFF; --s7: #7A5560; --s8: #9B8590; --s9: #D8C08A; }
+.mn-seg[data-k="facts"], .mn-seg-item i[data-k="facts"] { background: var(--s9); }
 .mn-seg[data-k="prelude"], .mn-seg-item i[data-k="prelude"] { background: var(--s1); }
 .mn-seg[data-k="people"], .mn-seg-item i[data-k="people"] { background: var(--s2); }
 .mn-seg[data-k="now"], .mn-seg-item i[data-k="now"] { background: var(--s3); }

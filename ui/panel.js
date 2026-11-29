@@ -2,13 +2,14 @@
 // 面板关着时不渲染、不订阅 DOM、不跑任何更新;状态变化通过 bus 订阅,开着才重绘(rAF 合并)。
 
 import { beginEvent, peekData, resolveCapsule, scheduleSave, summary } from '../core/state.js';
-import { activeAnchors, anchorLine, estimateTokens, retiredAnchors, sectionsFromText } from '../core/memory.js';
+import { activeAnchors, alertsOf, estimateTokens, factsOf, normalizeDate, pruneAlerts, retiredAnchors, sectionsFromText } from '../core/memory.js';
+import { adoptAlertDate, alertFloorNo, dismissAlert, setFacts } from '../core/facts.js';
 import { getSettings, saveSettings, currentPresetName, effectiveRecordLang, DEFAULT_SETTINGS } from '../core/settings.js';
 import { pushNotice, status, subscribe } from '../core/bus.js';
 import { clearChatData, clearSkipped, countPending, foldNowExclusive, kick, rewriteCapsule, setSource, skippedList, startBackfill, stopBackfill, tidyAnchorsExclusive } from '../core/recorder.js';
 import { editableMemoryText, restoreAnchor, retireAnchor, saveMemoryText, undoFold, undoableCount, unfoldedTokens } from '../core/fold.js';
 import { reconcile, restoreAll } from '../core/hide.js';
-import { PART_KEYS, injectStats, refreshInject } from '../core/inject.js';
+import { PART_KEYS, factsBlockText, injectStats, refreshInject } from '../core/inject.js';
 import { detectCandidates, isNameOk, sourceLabel, sourceOf } from '../core/extract.js';
 import { parsePeople } from '../core/people.js';
 import { chapterViews } from '../core/chapters.js';
@@ -49,6 +50,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
     let raf = 0;
     const ui = {
         expanded: new Set(), editingCap: null, editingMem: false, confirmDel: null, confirmRestore: false, confirmClear: false,
+        editingFacts: false, factsDraft: '', factsHint: '', factsFocus: false, alertsOpen: false,
         capLimit: 30, memOpen: new Set(), anchorOpen: new Set(), anchorLimits: {}, retiredOpen: false, srcOpen: false, injOpen: false, scan: null, tagScan: null, models: { loading: false, list: [], error: '' }, toast: '',
     };
 
@@ -134,7 +136,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
     }
 
     // ── 注入透明:上次注入多少 token、各部分占比、明细 ──
-    const PART_LABEL = { prelude: '前情', people: '人物', now: '现状', timeline: '时间线', open: '未结', anchors: '锚点', recall: '旧记录', recent: '近期记录' };
+    const PART_LABEL = { facts: '事实', prelude: '前情', people: '人物', now: '现状', timeline: '时间线', open: '未结', anchors: '锚点', recall: '旧记录', recent: '近期记录' };
     const WHY_LABEL = { recent: '最近没提到', budget: '预算裁剪', keyless: '没有关键词' };
     function injectCard(c, s) {
         const st = injectStats.last;
@@ -159,6 +161,38 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 <p class="mn-hint">召回的旧记录(${(st.recall || []).length}):</p>${(st.recall || []).map(r => `<div class="mn-inj-line"><b>${esc(r.range || '')}</b> ${esc(recallTitle(r.id))}<span class="mn-anchor-meta mn-inj-why">命中:${esc(r.hits.join('、'))}${r.excerpt ? `·附原文 ${r.excerpt} 字` : ''}</span></div>`).join('') || '<div class="mn-inj-line">无</div>'}</div>`;
         }
         return html + '</section>';
+    }
+
+    // ── 不一致提醒:接在失败条后面;超过 3 条只显示最新 3 条,下面「还有 N 条」展开 ──
+    const ALERT_SHOW = 3;
+    function alertRow(c, a) {
+        const no = alertFloorNo(c, a);
+        const at = no ? `第 ${no} 楼` : '';
+        const link = (action, label, icon = '') => `<button class="mn-link" data-action="${action}" data-id="${esc(a.id)}">${icon}<span>${label}</span></button>`;
+        let title, lines, links, small;
+        if (a.kind === 'date') {
+            title = `${at ? at + '写' : '这一楼写'}的日期比之前早`;
+            lines = `<p>记录沿用的:${esc(a.was || '(空)')}</p><p>这一楼写的:${esc(a.now)}</p>`;
+            links = link('alert-date', '改用这一楼的日期', I.ICON_CHECK) + link('alert-dismiss', '不用管');
+            small = '之后新写的札记会从这个日期接着算;已经写好的可以在札记页里手动改日期。';
+        } else {
+            title = `${at ? at + ':' : ''}${esc(a.about)}的写法和记下的不一样`;
+            lines = `<p>记下的:${esc(a.was)}</p><p>这一楼:${esc(a.now)}</p>`;
+            links = (a.kind === 'fact' ? '' : link('alert-pin-was', '钉住记下的', I.ICON_PIN))
+                + link('alert-pin-now', a.kind === 'fact' ? '改用这一楼的' : '钉住这一楼的', I.ICON_PIN) + link('alert-dismiss', '不用管');
+            small = '正文写错了的话,可以回到这一楼改掉。钉住之后,模型以后都按钉住的说法写。';
+        }
+        return `<div class="mn-note mn-note-alert" data-alert="${esc(a.kind)}"><span class="mn-note-ico">${I.ICON_WARN}</span><div class="mn-note-body"><b>${title}</b>${lines}<div class="mn-links mn-links-wrap">${links}</div><small>${small}</small></div></div>`;
+    }
+    function alertsBlock(c, data) {
+        const all = alertsOf(data).slice().reverse(); // 最新的在前
+        if (!all.length) return '';
+        const shown = ui.alertsOpen ? all : all.slice(0, ALERT_SHOW);
+        let html = shown.map(a => alertRow(c, a)).join('');
+        if (all.length > ALERT_SHOW) {
+            html += `<button class="mn-link mn-link-l mn-alerts-more" data-action="alerts-more" aria-expanded="${ui.alertsOpen}"><span>${ui.alertsOpen ? '收起' : `还有 ${all.length - ALERT_SHOW} 条`}</span><span class="mn-chev${ui.alertsOpen ? ' down' : ''}">${I.ICON_CHEVRON}</span></button>`;
+        }
+        return `<div class="mn-notes mn-notes-alert">${html}</div>`;
     }
 
     function homePage(c, s) {
@@ -220,12 +254,14 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             notes += noteRow('', I.ICON_CHECK, `<p>${esc(n.msg)}</p>`, fmtTime(n.ts));
         }
         if (notes) notes = `<div class="mn-notes">${notes}</div>`;
+        const alerts = alertsBlock(c, data);
         if (fails) fails = `<div class="mn-notes mn-notes-fail">${fails}</div>`;
 
         const bigCls = `mn-big${bf.running ? ' running' : ''}`;
         const showTrack = bf.running;
         return `${statCard(c)}
         ${fails}
+        ${alerts}
         ${divider()}
         ${sourceCard(c, src)}
         ${divider()}
@@ -268,11 +304,12 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             if (open) {
                 if (editing) {
                     html += `<div class="mn-cap-body"><input class="mn-input" data-edit="title" value="${esc(cap.title)}" placeholder="标题">
+                        <label class="mn-field"><span class="mn-field-label">故事内日期</span><input class="mn-input" data-edit="date" value="${esc(cap.date || '')}" placeholder="如 8月19日,没有可以留空" maxlength="40" spellcheck="false"></label>
                         <textarea class="mn-textarea" data-edit="text" rows="7">${esc(cap.text)}</textarea>
                         <div class="mn-btn-row"><button class="mn-btn mn-btn-primary" data-action="save-cap" data-id="${esc(cap.id)}">保存</button><button class="mn-btn" data-action="cancel-edit">取消</button></div></div>`;
                 } else {
                     const delArmed = ui.confirmDel === cap.id;
-                    html += `<div class="mn-cap-body"><p class="mn-cap-text">${nl2br(cap.text)}</p>${cap.shifts?.length ? `<p class="mn-hint">人物变化:${esc(cap.shifts.map(x => `${x.who}——${x.t}`).join(';'))}</p>` : ''}${cap.now ? `<p class="mn-hint">现场:${nl2br(cap.now)}</p>` : ''}
+                    html += `<div class="mn-cap-body">${cap.date ? `<p class="mn-cap-date">故事内日期 · ${esc(cap.date)}</p>` : ''}<p class="mn-cap-text">${nl2br(cap.text)}</p>${cap.shifts?.length ? `<p class="mn-hint">人物变化:${esc(cap.shifts.map(x => `${x.who}——${x.t}`).join(';'))}</p>` : ''}${cap.now ? `<p class="mn-hint">现场:${nl2br(cap.now)}</p>` : ''}
                         <div class="mn-btn-row">
                             <button class="mn-btn" data-action="edit-cap" data-id="${esc(cap.id)}">${I.ICON_PEN}<span>编辑</span></button>
                             <button class="mn-btn" data-action="rewrite-cap" data-id="${esc(cap.id)}" ${status.busy ? 'disabled' : ''}>${I.ICON_REFRESH}<span>按原文重写</span></button>
@@ -317,6 +354,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                     : '';
                 html += `<div class="mn-anchor">${pearl}
                     <span class="mn-anchor-main"><span class="mn-anchor-text">${esc(a.t)}</span>${itemMeta}<span class="mn-anchor-meta">${esc(anchorRange(c, a.cap))}${a.key ? ` · ${esc(a.key)}` : ''}</span></span>
+                    <button class="mn-mini mn-mini-pin" data-action="pin-anchor" data-id="${esc(a.id)}" aria-label="钉住" title="钉住">${I.ICON_PIN}</button>
                     <button class="mn-mini" data-action="retire-anchor" data-id="${esc(a.id)}" aria-label="撤下" title="撤下">${I.ICON_RETIRE}</button></div>`;
             }
             if (group.length > limit) html += `<button class="mn-btn mn-btn-wide" data-action="more-anchors" data-kind="${esc(k)}">再显示 ${Math.min(ANCHOR_STEP, group.length - limit)} 条(还剩 ${group.length - limit})</button>`;
@@ -371,12 +409,42 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         const parsed = blocks.map(b => {
             const lines = b.raw.split('\n');
             if (!/^###\s+/.test(lines[0])) return null;
-            const rows = lines.slice(1).map(l => l.match(/^(倾向|当前|来由)\s*[:：]\s*(.*)$/)).filter(Boolean);
+            const rows = lines.slice(1).map(l => l.match(/^(倾向|当前|来由|特征|称呼)\s*[:：]\s*(.*)$/)).filter(Boolean);
             if (!rows.length) return null;
             return { name: lines[0].replace(/^###\s+/, ''), rows };
         });
         if (!blocks.length || parsed.some(x => !x)) return `<p class="mn-raw">${nl2br(text)}</p>`;
         return parsed.map(p => `<div class="mn-person">${pearl}<div class="mn-person-name">${esc(p.name)}</div><div class="mn-person-rows">${p.rows.map(r => `<div class="mn-lead mn-lead-fix"><span class="mn-lead-label">${r[1]}</span>${dots}<span class="mn-lead-val mn-lead-val-l">${esc(r[2])}</span></div>`).join('')}</div></div>`).join('');
+    }
+
+    // ── 不会变的事实:长期记忆页最上面,没有长期记忆时也显示 ──
+    const FACTS_EMPTY = '写在这里的内容每次都会交给模型,并且优先于记忆里的说法。适合放不会随剧情改变的东西:外貌特征、物品的样子、只有某人能用的称呼、故事开始前的年份。';
+    const FACTS_PLACEHOLDER = '一行一条,例如:\n老陈左眼失明\n那只玩偶的眼睛是绣上去的,不是扣子\n故事开始时是星历 300 年,主角 18 岁\n星历 287 年(主角 5 岁)老宅失火';
+    const FACTS_PIN_HINT = '已把这条带过来。只留不会变的部分,删掉「现在在哪、谁拿着」这类会变的内容,再保存。';
+    function factsBlock(c, data) {
+        const list = factsOf(data);
+        const tok = list.length ? estimateTokens(factsBlockText(list)) : 0;
+        const edit = ui.editingFacts ? '' : `<button class="mn-linkbtn mn-facts-edit" data-action="edit-facts" aria-label="编辑" title="编辑">${I.ICON_PEN}</button>`;
+        let html = `<section class="mn-sec mn-facts" data-block="facts">${secHead('不会变的事实', edit)}<p class="mn-sec-sub">${list.length} 条 · 约 ${tok} token</p>`;
+        if (ui.editingFacts) {
+            html += `${ui.factsHint ? `<p class="mn-hint mn-facts-hint">${esc(ui.factsHint)}</p>` : ''}
+                <textarea class="mn-textarea" data-edit="facts" rows="8" placeholder="${esc(FACTS_PLACEHOLDER).replace(/\n/g, '&#10;')}" spellcheck="false">${esc(ui.factsDraft)}</textarea>
+                <div class="mn-btn-row"><button class="mn-btn mn-btn-primary" data-action="save-facts">保存</button><button class="mn-btn" data-action="cancel-facts">取消</button></div>`;
+        } else if (list.length) {
+            html += `<div class="mn-tls">${list.map(f => `<div class="mn-tl mn-tl-raw">${pearl}<span class="mn-tl-t">${esc(f)}</span></div>`).join('')}</div>`;
+        } else {
+            html += `<p class="mn-hint mn-facts-empty">${esc(FACTS_EMPTY)}</p>`;
+        }
+        return html + '</section>';
+    }
+    /** 把一行带到事实编辑框:追加在原有内容后面,进入编辑状态,不直接保存(由用户看过、删改之后自己点保存)。 */
+    function pinToFacts(c, line, hint = '') {
+        const cur = ui.editingFacts ? ui.factsDraft : factsOf(peekData(c)).join('\n');
+        const base = cur.replace(/\s+$/, '');
+        ui.factsDraft = base ? `${base}\n${line}` : line;
+        ui.editingFacts = true; ui.factsHint = hint; ui.factsFocus = true; ui.editingMem = false; ui.editingCap = null;
+        page = 'memory';
+        render();
     }
 
     function memoryPage(c, s) {
@@ -388,6 +456,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         const editLink = ui.editingMem ? '' : `<button class="mn-linkbtn mn-edit-link" data-action="edit-mem" aria-label="编辑" title="编辑">${I.ICON_PEN}</button>`;
         let html = pageHead('长期记忆', `${mem ? `${mem.text.length} 字 · ${fmtTime(mem.ts)}` : '尚未生成'}`, editLink);
         html += `<p class="mn-sec-sub mn-mem-meta">未折叠的札记 ${un} / ${s.foldThreshold} tokens,超过后会自动折叠最早的一半 · 可撤销 ${nv} 次</p>`;
+        html += factsBlock(c, data); // 页头和说明之后的第一块
         if (status.lastFold && !status.lastFold.polished && mem) {
             html += `<div class="mn-notes"><div class="mn-note"><span class="mn-note-ico">${I.ICON_WARN}</span><div class="mn-note-body"><p>本次用了草稿${status.lastFold.reason ? `:${esc(status.lastFold.reason)}` : ''}</p><small>${fmtTime(status.lastFold.ts)} · 前情没有经过润色,事实和锚点完整</small></div></div></div>`;
         }
@@ -468,6 +537,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             ${numField('injectDepth', '深度', s.injectDepth ?? '', { min: 0, max: 200, placeholder: `跟随保留楼层数(${s.reserve})`, hint: '仅「聊天内」有效;留空 = 等于保留楼层数' })}
             <label class="mn-field"><span class="mn-field-label">角色</span>${selectHtml('injectRole', s.injectRole, [[0, 'system'], [1, 'user'], [2, 'assistant']])}</label>
             <label class="mn-field"><span class="mn-field-label">${langLabel}</span>${selectHtml('recordLang', effectiveRecordLang(c, s), [['zh', '简体中文'], ['ja', '日本語'], ['en', 'English']])}<span class="mn-hint">札记、长期记忆和注入给模型的标签用哪种语言写。正文是日语时选「日本語」,是英语时选「English」。按预设各记一份,切换预设后自动跟着换。已有的记录不会自动改写。</span></label>
+            <label class="mn-field"><span class="mn-field-label">我输入用的语言</span>${selectHtml('inputLang', s.inputLang || '', [['', '和记录语言相同'], ['zh', '简体中文'], ['ja', '日本語'], ['en', 'English']])}<span class="mn-hint">锚点和旧记录靠关键词在最近几楼里匹配。你输入用的语言和记录语言不同时选上,之后新写的札记会给关键词多配一个这种语言的叫法,你用它提起时也能匹配到。已有的记录不会补。</span></label>
             <label class="mn-field"><span class="mn-field-label">注入方式</span>${selectHtml('injectMode', s.injectMode, [['auto', '自动'], ['macro', '宏']])}${s.injectMode === 'macro' ? '<span class="mn-hint">已不再自动注入。把 <code>{{mnemosyne}}</code> 写进预设或角色卡里想放的位置,生成时会替换成长期记忆全文。</span>' : '<span class="mn-hint">自动 = 按下面的位置/深度/角色注入</span>'}</label>
             ${numField('anchorRecentFloors', '锚点参考的最近楼层数', s.anchorRecentFloors, { min: 1, max: 50, hint: '物品、数字、称呼、台词类锚点,相关词出现在这几层正文里才注入' })}
             ${numField('recallMax', '召回旧记录条数', s.recallMax, { min: 0, max: 10, hint: '最近几层提到某段旧记录的关键词时,把那段记录带回来;你最新一楼点名的那段优先,并附上原楼层里含关键词的段落;0 = 关闭' })}
@@ -488,7 +558,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         </section>
         <section class="mn-group">${secHead('数据')}
             <div class="mn-field"><span class="mn-field-label">清除这个聊天的记忆</span>
-                <span class="mn-hint">删掉札记、长期记忆、锚点、折叠版本和补建进度,并恢复插件隐藏的楼层。聊天正文、这个聊天的「摘要来源」和设置页的所有选项(包括独立 API)都不受影响。清除后可以重新补建。</span>
+                <span class="mn-hint">删掉札记、长期记忆、锚点、折叠版本和补建进度,并恢复插件隐藏的楼层。聊天正文、这个聊天的「摘要来源」和设置页的所有选项(包括独立 API)都不受影响,不会变的事实也会保留。清除后可以重新补建。</span>
                 <div class="mn-btn-row"><button class="mn-btn mn-btn-danger" data-action="clear-data" ${status.busy || !peekData(c) ? 'disabled' : ''}>${I.ICON_TRASH}<span>${ui.confirmClear ? '再点一次确认清除' : '清除数据'}</span></button></div></div>
         </section>`;
     }
@@ -514,6 +584,12 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         root.querySelector('.mn-tabs').innerHTML = TABS.map(t => `<button class="mn-tab${t.id === page ? ' active' : ''}" data-action="tab" data-page="${t.id}" aria-current="${t.id === page}"><span class="mn-tab-ico">${t.icon}</span><span class="mn-tab-label">${t.label}</span><span class="mn-tab-dot"></span></button>`).join('');
         const toastEl = root.querySelector('.mn-toast');
         toastEl.textContent = ui.toast; toastEl.classList.toggle('show', !!ui.toast);
+        if (ui.factsFocus) { // 从锚点、提醒钉过来:滚到事实块,光标落在追加的那一行末尾
+            ui.factsFocus = false;
+            root.querySelector('[data-block="facts"]')?.scrollIntoView?.({ block: 'start' });
+            const ta = root.querySelector('textarea[data-edit="facts"]');
+            if (ta) { ta.focus({ preventScroll: true }); ta.setSelectionRange(ta.value.length, ta.value.length); }
+        }
     }
 
     function scheduleRender() {
@@ -538,7 +614,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         const id = el?.dataset?.id;
         switch (action) {
             case 'close': close(); return;
-            case 'tab': page = el.dataset.page; ui.editingCap = null; ui.editingMem = false; ui.confirmDel = null; render(); return;
+            case 'tab': page = el.dataset.page; ui.editingCap = null; ui.editingMem = false; ui.editingFacts = false; ui.confirmDel = null; render(); return;
             case 'toggle-auto': s.autoRecord = !s.autoRecord; saveSettings(c); if (s.autoRecord) kick(c, 0); render(); return;
             case 'backfill': {
                 render(); const r = await startBackfill(c); if (r?.skipped) toast('有任务正在进行'); render(); return;
@@ -554,7 +630,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 if (!ui.confirmClear) { ui.confirmClear = true; render(); setTimeout(() => { ui.confirmClear = false; if (isOpen()) render(); }, 4000); return; }
                 ui.confirmClear = false;
                 const r = clearChatData(c);
-                ui.expanded.clear(); ui.editingCap = null; ui.editingMem = false; ui.confirmDel = null;
+                ui.expanded.clear(); ui.editingCap = null; ui.editingMem = false; ui.editingFacts = false; ui.confirmDel = null;
                 toast(r?.skipped ? '有任务正在进行,请先停止' : `已清除${r.unhidden ? `,恢复了 ${r.unhidden} 层` : ''}`);
                 return;
             }
@@ -566,6 +642,8 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 const d = peekData(c), cap = d?.capsules.find(x => x.id === id);
                 if (cap) {
                     cap.title = root.querySelector('[data-edit="title"]').value.trim();
+                    const dv = normalizeDate(root.querySelector('[data-edit="date"]').value);
+                    if (dv) cap.date = dv; else delete cap.date;
                     cap.text = root.querySelector('[data-edit="text"]').value.trim();
                     cap.tokens = estimateTokens(cap.title ? `${cap.title}:${cap.text}` : cap.text); // 和记录时一样,标题也算进去
                     scheduleSave(c); refreshInject(c);
@@ -579,6 +657,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 const k = d ? d.capsules.findIndex(x => x.id === id) : -1;
                 if (k >= 0) {
                     d.capsules.splice(k, 1);
+                    pruneAlerts(d); // 它名下的不一致提醒一并清掉
                     beginEvent(c);
                     reconcile(c, s.reserve);
                     scheduleSave(c); refreshInject(c); kick(c, 0);
@@ -592,6 +671,25 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 render(); return;
             }
             case 'edit-mem': ui.editingMem = true; render(); return;
+            case 'edit-facts': ui.editingFacts = true; ui.factsDraft = factsOf(peekData(c)).join('\n'); ui.factsHint = ''; render(); return;
+            case 'cancel-facts': ui.editingFacts = false; ui.factsHint = ''; render(); return;
+            case 'save-facts': setFacts(c, root.querySelector('[data-edit="facts"]').value); ui.editingFacts = false; ui.factsHint = ''; render(); return;
+            case 'pin-anchor': {
+                const a = activeAnchors(peekData(c)).find(x => x.id === id);
+                if (a) pinToFacts(c, a.k === '物品' && a.d ? `${a.t}(${a.d})` : a.t, FACTS_PIN_HINT);
+                return;
+            }
+            case 'alert-dismiss': dismissAlert(c, id); render(); return;
+            case 'alert-date': adoptAlertDate(c, id); render(); return;
+            case 'alert-pin-was': case 'alert-pin-now': {
+                const a = alertsOf(peekData(c)).find(x => x.id === id);
+                if (!a) return;
+                const line = `${a.about}:${action === 'alert-pin-was' ? a.was : a.now}`;
+                dismissAlert(c, id);
+                pinToFacts(c, line);
+                return;
+            }
+            case 'alerts-more': ui.alertsOpen = !ui.alertsOpen; render(); return;
             case 'save-mem': await saveMemoryText(c, root.querySelector('[data-edit="mem"]').value); ui.editingMem = false; render(); return;
             case 'undo-fold': {
                 const ok = undoFold(c);
@@ -740,6 +838,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         body = root.querySelector('.mn-main');
         root.addEventListener('click', onClick);
         root.addEventListener('change', onChange);
+        root.addEventListener('input', (e) => { if (e.target?.dataset?.edit === 'facts') ui.factsDraft = e.target.value; }); // 重绘时编辑中的内容不丢
     }
 
     function isOpen() { return !!host && host.style.display !== 'none'; }
@@ -761,7 +860,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         try { mql?.removeEventListener?.('change', scheduleRender); } catch { /* ignore */ }
         mql = null;
         cancelAnimationFrame(raf); raf = 0;
-        ui.editingCap = null; ui.editingMem = false; ui.confirmDel = null;
+        ui.editingCap = null; ui.editingMem = false; ui.editingFacts = false; ui.confirmDel = null;
     }
     function toggle() { isOpen() ? close() : open(); }
     function goto(p) { page = p; if (isOpen()) render(); }

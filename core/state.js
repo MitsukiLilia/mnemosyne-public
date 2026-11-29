@@ -6,7 +6,7 @@
 //   ④ 平时只读,不做整份深拷贝。
 
 import {
-    DATA_VERSION, estimateTokens, migrateData, rebuildText, rollbackVersions, versionIndexOf,
+    DATA_VERSION, estimateTokens, migrateData, pruneAlerts, rebuildText, rollbackVersions, versionIndexOf,
 } from './memory.js';
 
 export const MNEMO_KEY = 'mnemosyne';
@@ -350,6 +350,7 @@ function applyChecks(ctx, results, point) {
         out.notices.push('已并入长期记忆的楼层被删,相关锚点已清理,请手动检查前情');
     }
     if (out.rolledBack || out.pointsDropped) rebuildText(data);
+    if (out.changed) pruneAlerts(data); // 札记作废、被删、随回退移除时,属于它的不一致提醒一并清掉
     return out;
 }
 

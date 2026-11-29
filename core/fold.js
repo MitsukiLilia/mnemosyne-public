@@ -15,6 +15,7 @@ import { endsCleanly, generateJson, generateText, llmOptsFrom } from './llm.js';
 import { cleanMessageText, ensureRegexEngine } from './purify.js';
 import { PROMPT_ANCHOR_TIDY, PROMPT_CHAPTER_MERGE, PROMPT_FOLD_MERGE, PROMPT_FOLD_POLISH, SECTION_KEYS, SECTION_TITLES } from './prompts.js';
 import { sanitizeOrigins } from './people.js';
+import { factsPromptBlock } from './facts.js';
 import {
     activeAnchors, anchorsText, applyItems, asText, cloneMemory, composeMemory, dedupeAnchors, deriveAnchors, keysOf, parseSections,
     ITEM_KIND, normalizePoints, pointId, protectedIds, rebuildText, sectionsFromText,
@@ -322,6 +323,10 @@ export async function foldNow(ctx) {
     const newAnchors = deriveAnchors(batch, {}, batchIds);
     const validIds = new Set([...oldAnchors, ...newAnchors].map(a => a.id));
 
+    // 固定外貌与称呼:每条记录一行,格式同「人物变化」;没有就写(无)
+    const looksText = batch.map((c, i) => c.looks?.length ? `【序号${i + 1}】${c.looks.map(x => `${x.who}:${x.t}`).join(';')}` : '').filter(Boolean).join('\n');
+    const callsText = batch.map((c, i) => c.calls?.length ? `【序号${i + 1}】${c.calls.map(x => `${x.who} → ${x.to}:「${x.as}」${x.changed ? '(明确改口)' : ''}`).join(';')}` : '').filter(Boolean).join('\n');
+    const factsBlock = factsPromptBlock(data);
     const shiftText = batch.map((c, i) => c.shifts?.length ? `【序号${i + 1}】${c.shifts.map(x => `${x.who}:${x.t}`).join(';')}` : '').filter(Boolean).join('\n');
     const needy = batch.map((c, i) => ({ c, i })).filter(({ c }) => needsPoints(c));
     // 前情一节只给最后一篇的末尾(已有前情只读,用来衔接);其余四节整份给
@@ -333,11 +338,14 @@ export async function foldNow(ctx) {
     const user = `【当前分节】\n${secText}\n\n`
         + `【现有锚点】\n${oldAnchors.map(a => anchorLineWithId(a, ctx)).join('\n') || '(无)'}\n\n`
         + `【待合并的剧情记录】\n`
-        + batch.map((c, i) => `${i + 1}. ${rangeLabel(ctx, c)}${c.title ? c.title + ':' : ''}${c.text}`).join('\n')
+        + batch.map((c, i) => `${i + 1}. ${rangeLabel(ctx, c)}${c.date ? `〔${c.date}〕` : ''}${c.title ? c.title + ':' : ''}${c.text}`).join('\n')
         + `\n\n【这批记录的人物变化】\n${shiftText || '(无;请从记录正文里自己判断)'}`
+        + `\n\n【这批记录里写到的固定外貌】\n${looksText || '(无)'}`
+        + `\n\n【这批记录里出现的称呼】\n${callsText || '(无)'}`
         + (needy.length ? `\n\n【需要补必留点的记录线索】\n${needy.map(({ c, i }) => `【序号${i + 1}】\n${c.clues.map(x => `- ${x}`).join('\n')}`).join('\n')}` : '')
-        + `\n\n【这批记录的新锚点】\n${newAnchors.map(a => anchorLineWithId(a, ctx)).join('\n') || '(无)'}`;
-    const merged = await generateJson(ctx, PROMPT_FOLD_MERGE, user, opts);
+        + `\n\n【这批记录的新锚点】\n${newAnchors.map(a => anchorLineWithId(a, ctx)).join('\n') || '(无)'}`
+        + (factsBlock ? `\n\n${factsBlock}` : '');
+    const merged = await generateJson(ctx, PROMPT_FOLD_MERGE, user, { ...opts, alias: 'fold' });
     const draft = asText(merged.prelude);
     const sections = { prelude: draft };
     for (const k of SECTION_KEYS) if (k !== 'prelude') sections[k] = asText(merged[k]);

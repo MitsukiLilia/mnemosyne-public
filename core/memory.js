@@ -65,14 +65,14 @@ export function cloneMemory(mem) {
 
 export const pointId = (cap, i) => `${cap.id}:${i}`;
 
-const POINT_KEY_MAX = 40;
+const POINT_KEY_MAX = 60;
 const POINT_TEXT_MAX = 120;
 const POINT_ORIGIN_MAX = 120; // 物品的来历 d
-const ALIAS_MAX = 3;
+const ALIAS_MAX = 4;
 export const ITEM_KIND = '物品';
 export const ITEM_NOW_MAX = 60;
 
-/** key 可以用「/」写最多 3 个别名;拆分、去空、去重。入参可以是锚点、点或 key 字符串。 */
+/** key 可以用「/」写最多 4 个别名(含输入语言的别名);拆分、去空、去重。入参可以是锚点、点或 key 字符串。 */
 export function keysOf(a) {
     const raw = typeof a === 'string' ? a : a?.key;
     const out = [];
@@ -84,9 +84,9 @@ export function keysOf(a) {
     return out;
 }
 
-const CAP_KEYS_MAX = 6;
+const CAP_KEYS_MAX = 9;
 const CAP_KEY_LEN = 20;
-/** 札记的召回关键词:去空、去重、每个最长 20 字、最多 6 个;数组或用逗号/顿号/斜杠分隔的字符串都收。 */
+/** 札记的召回关键词:去空、去重、每个最长 20 字、最多 9 个;数组或用逗号/顿号/斜杠分隔的字符串都收。 */
 export function normalizeKeys(raw) {
     const list = Array.isArray(raw) ? raw : (typeof raw === 'string' ? raw.split(/[\/,，、;；\n]/) : []);
     const out = [];
@@ -144,6 +144,88 @@ export function normalizeShifts(raw) {
         if (who && t) out.push({ who, t });
     }
     return out;
+}
+
+/** 故事内日期:去首尾空白、压掉换行与连续空白、最长 20 字;其他类型当空。 */
+export function normalizeDate(raw) {
+    return typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().slice(0, 20) : '';
+}
+
+const oneLine = (v, max) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+
+/** 人物固定外貌:[{ who, t }],最多 3 条,t 最长 60 字;格式不对当空。 */
+export function normalizeLooks(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const it of raw) {
+        if (out.length >= 3) break;
+        if (!it || typeof it !== 'object') continue;
+        const who = oneLine(it.who, 30), t = oneLine(it.t, 60);
+        if (who && t) out.push({ who, t });
+    }
+    return out;
+}
+
+/** 人物之间的称呼:[{ who, to, as, changed }],最多 4 条;changed 只认布尔 true(字符串 "true"、1 都不算)。 */
+export function normalizeCalls(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const it of raw) {
+        if (out.length >= 4) break;
+        if (!it || typeof it !== 'object') continue;
+        const who = oneLine(it.who, 30), to = oneLine(it.to, 30), as = oneLine(it.as, 30);
+        if (who && to && as) out.push({ who, to, as, changed: it.changed === true });
+    }
+    return out;
+}
+
+/**
+ * 模型报的不一致:[{ round, about, was, now }],最多 5 条;about/was/now 缺一就丢,was/now 最长 60 字。
+ * round 不是 1..n 的整数时给 null(由调用方落到札记的终点楼)。
+ */
+export function normalizeConflicts(raw, n) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const it of raw) {
+        if (out.length >= 5) break;
+        if (!it || typeof it !== 'object') continue;
+        const about = oneLine(it.about, 30), was = oneLine(it.was, 60), now = oneLine(it.now, 60);
+        if (!about || !was || !now) continue;
+        const r = Number(it.round);
+        // src:模型自己标的出处('fact' = 与用户的事实矛盾,'record' = 与已记下的固定信息矛盾);没标或乱写就留空,由文字比对兜底
+        const src = it.src === 'fact' || it.src === 'record' ? it.src : '';
+        out.push({ round: Number.isInteger(r) && r >= 1 && r <= n ? r : null, about, was, now, ...(src ? { src } : {}) });
+    }
+    return out;
+}
+
+// ── 不会变的事实(用户手写,data.facts) ──
+export const FACT_MAX = 200;
+
+/** 规整:数组或多行字符串都收;每条去首尾空白,空行丢掉,完全相同的去重,单条最长 200 字。 */
+export function normalizeFacts(raw) {
+    const list = Array.isArray(raw) ? raw : String(raw ?? '').split('\n');
+    const out = [];
+    for (const it of list) {
+        const t = String(it ?? '').trim().slice(0, FACT_MAX);
+        if (t && !out.includes(t)) out.push(t);
+    }
+    return out;
+}
+/** 读:没有这个字段、或不是数组,都当空。 */
+export const factsOf = (data) => (Array.isArray(data?.facts) ? data.facts.filter(x => typeof x === 'string' && x) : []);
+
+// ── 不一致提醒(data.alerts) ──
+export const ALERT_MAX = 30;
+export const alertsOf = (data) => (Array.isArray(data?.alerts) ? data.alerts : []);
+/** 提醒所属的札记已经不在了(作废、删楼、删除):提醒一并清掉。返回清掉几条。 */
+export function pruneAlerts(data) {
+    if (!Array.isArray(data?.alerts) || !data.alerts.length) return 0;
+    const ids = new Set(data.capsules.map(c => c.id));
+    const keep = data.alerts.filter(a => ids.has(a.capId));
+    const n = data.alerts.length - keep.length;
+    if (n) data.alerts = keep;
+    return n;
 }
 
 /** 现场快照:字符串(数组按行拼);其他类型当空。 */
