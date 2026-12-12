@@ -28,6 +28,8 @@ export const ICON_SWAP = S('<path d="M8 5v14"/><path d="m4.5 15.5 3.5 3.5 3.5-3.
 export const ICON_THREAD = S('<path d="M7 3.5c.3 2.2 1.1 3.3 3.3 4-2.2.7-3 1.8-3.3 4-.3-2.2-1.1-3.3-3.3-4 2.2-.7 3-1.8 3.3-4Z"/><path d="M16.5 12c.3 2.5 1.3 3.8 3.8 4.5-2.5.7-3.5 2-3.8 4.5-.3-2.5-1.3-3.8-3.8-4.5 2.5-.7 3.5-2 3.8-4.5Z"/><path d="m9.3 9.8 4.4 4.2"/>');
 /** 伏笔页的星:空心 = 没收,实心 = 点亮 / 收好的端点;颜色全由 .mn-th-star 的 CSS 决定。cls 可含 lit / on / sm。 */
 export const threadStar = (cls = '') => `<svg class="mn-th-star${cls ? ' ' + cls : ''}" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5c.6 4.8 2.3 7.6 7.5 9.5-5.2 1.9-6.9 4.7-7.5 9.5-.6-4.8-2.3-7.6-7.5-9.5 5.2-1.9 6.9-4.7 7.5-9.5Z"/></svg>`;
+// 伏笔页:临近的约定「自动带上」(钟面,和点亮的星区分开)
+export const ICON_CLOCK = S('<circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/>');
 export const ICON_FOLD = S('<path d="M5 8l7 4 7-4"/><path d="M5 13l7 4 7-4"/><path d="M12 3v5"/>');
 
 // 装饰件(占位线稿,后续会换成烧制素材;class 名是换素材的挂点)

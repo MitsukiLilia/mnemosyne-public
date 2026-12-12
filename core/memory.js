@@ -3,7 +3,7 @@
 // 所以润色改不了它,删札记时它也跟着消失。
 
 import {
-    ANCHOR_TITLE, POINT_KINDS, SECTION_KEYS, SECTION_TITLES, THREAD_CLOSED_MARK, THREAD_QUOTE_LABEL, THREAD_QUOTE_MAX, THREAD_TITLE, isThreadKind, threadCapOf,
+    ANCHOR_TITLE, DUE_MAX, POINT_KINDS, SECTION_KEYS, SECTION_TITLES, THREAD_CLOSED_MARK, THREAD_QUOTE_LABEL, THREAD_QUOTE_MAX, THREAD_TITLE, isThreadKind, threadCapOf,
 } from './prompts.js';
 
 // ── token 估算(预算用,同步、O(长度)) ──
@@ -74,6 +74,8 @@ const POINT_TEXT_MAX = 120;
 const POINT_ORIGIN_MAX = 120; // 物品的来历 d
 const ALIAS_MAX = 4;
 export const ITEM_KIND = '物品';
+/** 能带 due(约在几天后)的类别。 */
+export const PROMISE_KIND = '约定';
 export const ITEM_NOW_MAX = 60;
 
 /** key 可以用「/」写最多 4 个别名(含输入语言的别名);拆分、去空、去重。入参可以是锚点、点或 key 字符串。 */
@@ -117,6 +119,7 @@ function joinKeys(keys, max) {
  * 必留点解析:格式不对、类别不认识的丢掉,永远返回数组(不因为它让整则札记失败)。
  * 两个名额分开数:max 管台词、物品、数字、称呼、推测;threadMax 管约定、伏笔、心愿(默认按 threadCapOf(max):max 为 0 时线也不收)。
  * 线可以带原话 q:去首尾空白、压掉换行,超过 THREAD_QUOTE_MAX 字的整条丢掉 q(截半句的原话没法逐字引用)。q 是否真在原文里由 verifyQuotes 另核。
+ * 约定可以带 due(约在这条记录的 date 之后几天):0～DUE_MAX 的整数才存;伏笔、心愿给了也丢掉。札记没有 date 时由调用方再丢(见 normalizeCapsules)。
  */
 export function normalizePoints(raw, max = 5, threadMax = threadCapOf(max)) {
     if (!Array.isArray(raw)) return [];
@@ -141,6 +144,7 @@ export function normalizePoints(raw, max = 5, threadMax = threadCapOf(max)) {
         if (thread) { // 原话只属于线;空串当没有
             const q = typeof p.q === 'string' ? p.q.replace(/\s+/g, ' ').trim() : '';
             if (q && q.length <= THREAD_QUOTE_MAX) pt.q = q;
+            if (k === PROMISE_KIND) { const due = dayCount(p.due, DUE_MAX); if (due !== null) pt.due = due; }
             nThread++;
         } else nOther++;
         out.push(pt);
@@ -184,6 +188,15 @@ export function normalizeShifts(raw) {
         if (who && t) out.push({ who, t });
     }
     return out;
+}
+
+/**
+ * 天数(札记的 gap、约定的 due):非负整数(字符串数字也认),不超过 max;其余一律 null。
+ * 小数、负数、超上限都当没给,不去凑整、不截到上限:算错的天数比没有天数更误事。
+ */
+export function dayCount(raw, max) {
+    const n = typeof raw === 'number' ? raw : (typeof raw === 'string' && /^\s*\d+\s*$/.test(raw) ? Number(raw) : NaN);
+    return Number.isInteger(n) && n >= 0 && n <= max ? n : null;
 }
 
 /** 故事内日期:去首尾空白、压掉换行与连续空白、最长 20 字;其他类型当空。 */
@@ -371,16 +384,52 @@ export function rebuildText(data) {
 //   memory.threadMarks[id] = [{ at, t }]      模型说「提」到了,最多 THREAD_MARKS_MAX 个,留最新的
 //   memory.threadEnd[id]   = { at, t, ts }    用户确认收好(或手动标为已收,at 为 null)
 //   data.threadLit         = [id, ...]        用户点亮的线(不在 memory 里:撤销折叠不熄灭)
+//   data.threadSoonOff     = [id, ...]        用户对临近的约定点了「停自动」:不自动带上,也不写天数(同 threadLit,不在 memory 里)
 // 前四个在 memory 里:跟着折叠的版本记录一起存、一起撤销。
+// 故事里过了几天(storyDays)也是派生的:札记上只存 gap(离前一条隔几天)、约定上只存 due(约在几天后),不存「第几天」。
 
 export const THREAD_MARKS_MAX = 3;
 export const THREAD_LIT_MAX = 3;
 export const THREAD_NOTE_MAX = 60;
+/** 约定离约期还有 0～这么多天(含今天)算「临近」:自动带进注入。不做设置项。 */
+export const THREAD_SOON_DAYS = 3;
+
+/**
+ * 故事第几天(纯函数,只派生、不存):沿 data.capsules 的顺序给每则有 date 的札记算 { seg, day }。
+ * - 第一则有 date 的:开一段,day = 0。
+ * - 之后有 date 且有 gap:同一段,day = 上一则有 date 的 day + gap。
+ * - 有 date 但没有 gap(旧数据、模型算不出):date 文字和上一则有 date 的完全相同就当 gap 0,否则另开一段(seg + 1,day = 0)。
+ * - 没有 date:没有 day,也不打断前后。
+ * 不同段的 day 不能相减(段与段之间隔了多久不知道)。now = 最后一则有 day 的札记,没有就是 null。
+ * 删楼、撤销札记之后重新算一遍就自然对了,所以不落库。旧聊天没有 gap,会断成很多段,大多数线没有天数,这是预期的。
+ */
+export function storyDays(data) {
+    const of = new Map();
+    let last = null, seg = -1;
+    for (const cap of data?.capsules || []) {
+        const date = typeof cap?.date === 'string' ? cap.date : '';
+        if (!date) continue;
+        const gap = Number.isInteger(cap.gap) && cap.gap >= 0 ? cap.gap : null;
+        let d;
+        if (!last) d = { seg: ++seg, day: 0 };
+        else if (gap !== null) d = { seg: last.seg, day: last.day + gap };
+        else if (date === last.date) d = { seg: last.seg, day: last.day };
+        else d = { seg: ++seg, day: 0 };
+        of.set(cap, d);
+        last = { ...d, date };
+    }
+    return { of, now: last ? { seg: last.seg, day: last.day } : null };
+}
+
+/** b 比 a 晚几天;不同段、任一方没有 day 返回 null(不知道)。 */
+export const dayDiff = (a, b) => (a && b && a.seg === b.seg ? b.day - a.day : null);
 
 const objOf = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
 const marksOf = (mem, id) => { const m = objOf(mem?.threadMarks)[id]; return Array.isArray(m) ? m : []; };
 /** 点亮的线 id(原样读,不校验;校验见 litIds)。 */
 const rawLit = (data) => (Array.isArray(data?.threadLit) ? data.threadLit.filter(x => typeof x === 'string') : []);
+/** 停自动的约定 id(原样读)。 */
+const rawSoonOff = (data) => (Array.isArray(data?.threadSoonOff) ? data.threadSoonOff.filter(x => typeof x === 'string') : []);
 
 function eachThread(data, fn) {
     for (const cap of data?.capsules || []) {
@@ -396,7 +445,9 @@ function eachThread(data, fn) {
 
 /**
  * 没收的线:所有札记(不论是否已折叠)里的约定、伏笔、心愿,去掉已撤下的。按来源顺序。
- * 每条 { id, k, t, key, q, at(来源楼的楼层 id), folded, cap, p, ask, marks, lit }。
+ * 每条 { id, k, t, key, q, at(来源楼的楼层 id), folded, cap, p, ask, marks, lit,
+ *       born(来源札记的 { seg, day } 或 null), now(故事的「现在」,同上), due(约定才有,否则 null),
+ *       left(约期 − 现在,天;算不出为 null), soonOff(用户停了自动), soon(临近且没停:自动带进注入) }。
  */
 export function openThreads(data) {
     const out = [];
@@ -405,10 +456,18 @@ export function openThreads(data) {
     const ret = objOf(mem?.retired);
     const ask = objOf(mem?.threadAsk);
     const lit = new Set(rawLit(data));
+    const off = new Set(rawSoonOff(data));
+    const days = storyDays(data);
     eachThread(data, (cap, p, id) => {
         if (ret[id] !== undefined) return;
+        const born = days.of.get(cap) || null;
+        const due = p.k === PROMISE_KIND && Number.isInteger(p.due) && p.due >= 0 ? p.due : null;
+        const d = due === null ? null : dayDiff(days.now, born);
+        const left = d === null ? null : d + due; // 到期日(born.day + due) − 现在.day
+        const soonOff = p.k === PROMISE_KIND && off.has(id);
         out.push({ id, k: p.k, t: p.t, key: p.key || '', q: p.q || '', at: p.at, folded: !!cap.folded, cap, p,
-            ask: ask[id] && typeof ask[id] === 'object' ? ask[id] : null, marks: marksOf(mem, id), lit: lit.has(id) });
+            ask: ask[id] && typeof ask[id] === 'object' ? ask[id] : null, marks: marksOf(mem, id), lit: lit.has(id),
+            born, now: days.now, due, left, soonOff, soon: !soonOff && left !== null && left >= 0 && left <= THREAD_SOON_DAYS });
     });
     return out;
 }
@@ -442,13 +501,25 @@ export function litIds(data) {
     return lit.filter(id => open.has(id));
 }
 
-/** 点亮列表里去掉已收、已删的;有变化返回 true(调用方负责保存)。 */
+/** 停自动且仍然没收的约定 id(已收、已删的自动不算)。 */
+export function soonOffIds(data) {
+    const off = rawSoonOff(data);
+    if (!off.length) return [];
+    const open = new Set(openThreads(data).filter(t => t.k === PROMISE_KIND).map(t => t.id));
+    return off.filter(id => open.has(id));
+}
+
+/** 点亮列表、停自动列表里去掉已收、已删的;有变化返回 true(调用方负责保存)。两份用同一套清理,调用处不用分开写。 */
 export function pruneThreadLit(data) {
-    if (!Array.isArray(data?.threadLit)) return false;
-    const keep = litIds(data);
-    if (keep.length === data.threadLit.length) return false;
-    if (keep.length) data.threadLit = keep; else delete data.threadLit;
-    return true;
+    let changed = false;
+    for (const [f, keepOf] of [['threadLit', litIds], ['threadSoonOff', soonOffIds]]) {
+        if (!Array.isArray(data?.[f])) continue;
+        const keep = keepOf(data);
+        if (keep.length === data[f].length) continue;
+        if (keep.length) data[f] = keep; else delete data[f];
+        changed = true;
+    }
+    return changed;
 }
 
 /** memory 里的线状态去掉已经没有对应点的 id(札记作废、删除后);原地改,返回是否有变化。 */

@@ -3,6 +3,7 @@
 // 人物与关系只注入在场的和最近提到的;当前状态优先用比长期记忆更新的札记快照;每次构建顺带记一份统计(injectStats.last)。
 // 伏笔与约定(线:约定、伏笔、心愿)单独一节,见 threadPart:没收的线只为已折叠札记里的写行,超过 THREAD_RESIDENT_MAX 条时久未提起的平时不写;
 //   收好的线只在 key 出现于最近几层时写一行;点亮的、用户点名的、key 命中的线附原文摘录(每次最多 THREAD_EXCERPT_MAX 条)。线的行不被预算裁掉。
+//   约定算得出约期时行尾带天数;离约期 0～THREAD_SOON_DAYS 天的(临近)和点亮的一样常驻,不论来源札记折没折叠(用户「停自动」的除外)。
 // 锚点筛选(不含线):推测没了结就始终注入;其余类别(含物品的来历与现状)只在 key(任一别名)出现于最近几层正文时注入;key 为空的只在锚点总数不多时注入。
 // 旧记录召回:最近几楼文本里出现了某个已折叠札记的关键词(本地索引,见 recall.js)就把它的原始记录带回;与锚点筛选共用同一份最近文本。
 //   用户最新一楼点名的札记排在前面,并从它覆盖的原楼层里摘出含那些词的段落附在后面(每则最多 EXCERPT_CHARS 字)。
@@ -13,7 +14,7 @@ import { peekData, maxContextSize, isStory, estimateTokens, resolveCapsule, idIn
 import { getSettings, effectiveDepth, effectiveRecordLang } from './settings.js';
 import {
     DATE_SAME_DAY, FACTS_HEADER, FACTS_TITLE, MEMORY_HEADER, PEOPLE_HEADER, POINT_KINDS, SECTION_KEYS, SECTION_TITLES, ANCHOR_TITLE, RECALL_TITLE, RECALL_HEADER, EXCERPT_LABEL,
-    THREAD_ASK_LABEL, THREAD_HEADER, THREAD_LIT_LABEL, THREAD_TITLE, isThreadKind, localizeInjection,
+    THREAD_ASK_LABEL, THREAD_HEADER, THREAD_LIT_LABEL, THREAD_TITLE, isThreadKind, localizeInjection, threadDueLabel,
 } from './prompts.js';
 import { PEOPLE_LIMIT, parsePeople, presentLine, selectPeople } from './people.js';
 import { DUP_RE, activeAnchors, anchorLine, asText, closedThreadLine, closedThreads, factsOf, keysOf, openThreads, sectionsFromText, threadLine } from './memory.js';
@@ -231,8 +232,10 @@ export function threadExcerpts(ctx, th, which = 'src', settings = getSettings(ct
     return [];
 }
 
-/** 参与「常驻 / 久未提起」排名的线:已折叠的或带原话的,且没被点亮。注入和伏笔页共用。 */
-export const threadRanked = (t) => (t.folded || !!t.q) && !t.lit;
+/** 参与「常驻 / 久未提起」排名的线:已折叠的或带原话的,且没被点亮、也不是临近自动带上的(t.soon,见 openThreads)。注入和伏笔页共用。 */
+export const threadRanked = (t) => (t.folded || !!t.q) && !t.lit && !t.soon;
+/** 约定行尾的天数标签:停自动的、算不出的不写。 */
+const dueTail = (t) => (t.soonOff ? '' : threadDueLabel(t.left));
 
 /**
  * 「伏笔与约定」一节的素材。返回 null(没有可写的)或
@@ -247,9 +250,10 @@ function threadPart(ctx, data, settings, hit, userText) {
     // 没收的线:只为已折叠札记里的写行(未折叠的整段在「近期记录」里);点亮的、有待确认的永远常驻。
     // 两个例外,来源札记还没折叠也写行:点亮的(「打算近期回收」这句话得让模型看到);带原话 q 的(近期记录只有概括,没有原话,
     //   原楼层滑出上下文之后、札记折叠之前这段时间,模型手里会没有原话)。
-    const folded = open.filter(t => t.lit || threadRanked(t));
-    // 只有用户点亮的永远常驻;模型报了「疑似已收」的不享受这个待遇(用户久不确认时会越攒越多),照常按最近活动排
-    const pinned = (t) => t.lit;
+    // 第三个例外:临近的约定(t.soon)自动带上,不论折没折叠、有没有原话,也不占点亮的名额。过了约期的不再自动带,照常排名。
+    const folded = open.filter(t => t.lit || t.soon || threadRanked(t));
+    // 只有用户点亮的和临近的约定永远常驻;模型报了「疑似已收」的不享受这个待遇(用户久不确认时会越攒越多),照常按最近活动排
+    const pinned = (t) => t.lit || t.soon;
     const rest = folded.filter(threadRanked);
     const split = splitIdleThreads(rest, (t) => threadActivity(ctx, t));
     const shownSet = new Set(split.resident);
@@ -286,7 +290,7 @@ function threadPart(ctx, data, settings, hit, userText) {
         if (!isThreadKind(k)) continue;
         for (const t of shown) {
             if (t.k !== k) continue;
-            const tail = (t.ask ? THREAD_ASK_LABEL(t.ask.at, t.ask.t || '') : '') + (t.lit ? THREAD_LIT_LABEL : '');
+            const tail = (t.ask ? THREAD_ASK_LABEL(t.ask.at, t.ask.t || '') : '') + (t.lit ? THREAD_LIT_LABEL : '') + dueTail(t);
             const line = threadLine(t) + tail;
             // lineEx:原文摘录真的附上了(没被预算丢掉)时用的写法,行里不再重复那句原话
             rows.push({ line, lineEx: t.q && blockOf.has(t) ? threadLine({ ...t, q: '' }) + tail : '', tok: estimateTokens(line) + 1, ex: blockOf.has(t) ? blockOf.get(t) : -1 });

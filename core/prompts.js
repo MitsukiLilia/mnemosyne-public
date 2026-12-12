@@ -18,12 +18,25 @@ export const threadCapOf = (maxPoints) => (Math.floor(Number(maxPoints) || 0) > 
 export const THREAD_QUOTE_MAX = 80;
 /** 注入与全文里「线」这一节的标题。 */
 export const THREAD_TITLE = '伏笔与约定';
-export const THREAD_HEADER = '以下是故事里埋下的线。还没有交代的,供需要时接上,不必急着回收,也不要在一次回复里集中回收;带「原话」或附了当时原文的,直接引用时逐字照原话,只是呼应时也要对准其中的物件、数字和细节;标了「用户打算近期回收」的,只在眼下的场景和时机自然合适时顺势接上,时机没到就不要提它,也不要为它跳过时间;标了「已收」或「可能已在 #」的是已经发生过的事,只用来保持前后一致,不要再写一遍。';
+export const THREAD_HEADER = '以下是故事里埋下的线。还没有交代的,供需要时接上,不必急着回收,也不要在一次回复里集中回收;带「原话」或附了当时原文的,直接引用时逐字照原话,只是呼应时也要对准其中的物件、数字和细节;标了「用户打算近期回收」的,只在眼下的场景和时机自然合适时顺势接上,时机没到就不要提它,也不要为它跳过时间;标了「已收」或「可能已在 #」的是已经发生过的事,只用来保持前后一致,不要再写一遍。带约期标签的:天数只供把握时间,别让角色说出口;临近时可以自然惦记,近期提过或情境不合就不提;到了日子也只在情境允许时推进,不硬转场,不替角色做决定;过期没兑现的不编原因;天数只算到上一段记录,最新对话已跳过时间或正在赴约的,以最新对话为准。';
 /** 线的行里用到的固定标签(存档与注入都用中文,注入时由 localizeInjection 换成记录语言)。 */
 export const THREAD_QUOTE_LABEL = '｜原话:';
 export const THREAD_LIT_LABEL = '｜用户打算近期回收';
 export const THREAD_ASK_LABEL = (n, t) => `｜可能已在 #${n} 收过:${t}`;
 export const THREAD_CLOSED_MARK = '已收';
+/**
+ * 约期标签(约定的 due 算得出离「现在」还有几天时写在行尾;停自动的不写)。
+ * 写得像冷数据,不像舞台指令:模型只拿它把握时间分寸。n 为正整数。
+ */
+export const THREAD_DUE_LEFT_LABEL = (n) => `｜距约期 ${n} 天`;
+export const THREAD_DUE_TODAY_LABEL = '｜今日约期';
+export const THREAD_DUE_PAST_LABEL = (n) => `｜约期已过 ${n} 天`;
+/** left = 到期日 − 现在(天);null = 不知道,不写。 */
+export const threadDueLabel = (left) => (left === null || left === undefined || !Number.isInteger(left) ? ''
+    : left > 0 ? THREAD_DUE_LEFT_LABEL(left) : left === 0 ? THREAD_DUE_TODAY_LABEL : THREAD_DUE_PAST_LABEL(-left));
+/** 札记的 gap(离前一条记录隔几天)与约定的 due(约在几天后)的上限;超过的当没给。 */
+export const GAP_MAX = 36500;
+export const DUE_MAX = 3650;
 
 /** 札记提示词。n = 每则札记最多收几条必留点(不含线);线另算,名额见 threadCapOf。 */
 export function capsulePrompt(n) {
@@ -49,6 +62,7 @@ export function capsulePrompt(n) {
    - 数字:跟主要人物长期相关的金额、日期、次数、年龄、编号等具体数值。
    - 称呼:称呼的变化(谁开始改口怎么叫谁)。
    - 约定:双方明确说定、留待日后兑现的约定、承诺、誓言。当场或紧接着就兑现的日常小事不收;已经生效并一直持续的生活安排、规矩、常驻的关系(住在一起、每天做某事、已经结下的契约)不是待兑现的约定,写进 text 或 shifts;两人商量好并已着手执行的当下对策也不算。
+     约定可以多一个 due 字段(整数):以这条记录的 date 为基准,约好的那一天在几天之后,约在当天写 0。只在原文给了能定位的时间时才给(「明天」「下周一」「三天后」「月底」「等到 8月26日」);「以后」「总有一天」「有空的时候」不给;这条记录的 date 留空时不给。伏笔、心愿不给 due。
    - 伏笔:被刻意提起却还没有交代的线索:留白未解的异常细节、被隐瞒的真相、暗中埋下的隐患。普通的背景说明、已经讲明因果的铺垫不算。
    - 心愿:某个人自己许下、写下或说出口的愿望和憧憬(想去哪里、想吃什么、想要什么、希望有一天能怎样),没有和别人说定,但以后可能被实现或被提起。日记、便条、清单上写的愿望也算。
      已经决定并着手去做的打算、对策、计划不是心愿,写进 text 或 shifts;敌意、图谋、阴谋也不是心愿,构成悬念的记成伏笔。
@@ -66,12 +80,15 @@ export function capsulePrompt(n) {
 9. keys:3～6 个原样词,用来日后在剧情里重新提到这一段时把它找回来:
    这一段特有的地名、物件名、事件里的专有说法、次要人物名。
    不要写几乎每轮都会出现的主要人物名和常用称呼。照原文写,拿不准就少写。
-10. date 与 dateSaid:date 是这条记录结束时的故事内日期,只写日期本身(如「8月19日」「星历300年3月2日」「第三天」),20 字以内;判断不了就给空字符串。按下面几条定:
+10. date、dateSaid 与 gap:date 是这条记录结束时的故事内日期,只写日期本身(如「8月19日」「星历300年3月2日」「第三天」),20 字以内;判断不了就给空字符串。按下面几条定:
    - 这一段原文(包括每楼的摘要块)写明了日期:照原文记。
    - 原文没写日期:从用户消息里「上一段记录结束时」的日期接着算。原文写明了间隔(「三天后」「次日早晨」)就加上间隔;原文没有写过夜、换日,就是同一天,照抄上一段的日期。楼层数、轮数不代表天数。
    - 上一段也没有日期、原文也没写:date 留空,不要编。
    - 回忆、梦境、转述里出现的日期是过去的事,不是这一段的日期。
    - 这一段原文写的日期比上一段记录的日期更早(且不是回忆):date 仍然沿用上一段的日期接着算,不要改用更早的那个;同时在 dateSaid 里照原文写出原文的那个日期。没有这种情况时 dateSaid 给空字符串。
+   gap:这条记录的 date 比前一条记录的 date 晚几天,整数,同一天写 0。「前一条记录」指这次输出的 capsules 里排在它前面的那一条;capsules 里的第一条,前一条就是用户消息里「上一段记录结束时」那一条(用它的「日期」)。
+   - 只有两边的日期都确定、间隔算得出来时才给:这条记录的 date 留空、前一条没有日期(第一条而用户消息里没有「上一段记录结束时」、或其中没有日期一行;或前面那条的 date 留空)、或原文只写了「几天后」「某个春天」这类算不出天数的说法,gap 给 null。
+   - 和 date 的规则一致:楼层数、轮数不代表天数;回忆、梦境里的日期不算;有 dateSaid 的情况,gap 按沿用后的 date 算(通常是 0)。
 11. looks 与 calls:
    looks:这一段原文里写到了的人物固定外貌,每人一条 {"who":"人名","t":"……"},最多 3 条,t 60 字以内,尽量用原文词句。
    - 只收不会随剧情改变的体貌:瞳色、发色、身高体格、伤疤、残疾、胎记这一类。
@@ -95,7 +112,7 @@ export function capsulePrompt(n) {
 ${threadReportRules('这几轮对话里', '', '- round:发生在哪一轮(轮号)。').split('\n').map(l => '   ' + l).join('\n')}
 
 输出:只输出一个 JSON 对象,不要解释,不要代码围栏。每一轮都必须恰好被一条记录覆盖,不遗漏、不重复:
-{"capsules":[{"rounds":[1],"title":"……","text":"……","date":"……","dateSaid":"","points":[{"k":"物品","t":"……","key":"……/……","d":"……"},{"k":"约定","t":"……","key":"……"},{"k":"心愿","t":"……","key":"……","q":"……"}],"shifts":[{"who":"……","t":"……"}],"now":"……","looks":[{"who":"……","t":"……"}],"calls":[{"who":"……","to":"……","as":"……","changed":false}],"keys":["……","……"]}],"conflicts":[{"round":1,"src":"fact","about":"……","was":"……","now":"……"}],"threads":[{"id":"……","state":"收","round":1,"t":"……"}]}`;
+{"capsules":[{"rounds":[1],"title":"……","text":"……","date":"……","dateSaid":"","gap":0,"points":[{"k":"物品","t":"……","key":"……/……","d":"……"},{"k":"约定","t":"……","key":"……"},{"k":"心愿","t":"……","key":"……","q":"……"}],"shifts":[{"who":"……","t":"……"}],"now":"……","looks":[{"who":"……","t":"……"}],"calls":[{"who":"……","to":"……","as":"……","changed":false}],"keys":["……","……"]}],"conflicts":[{"round":1,"src":"fact","about":"……","was":"……","now":"……"}],"threads":[{"id":"……","state":"收","round":1,"t":"……"}]}`;
 }
 
 /**
@@ -268,13 +285,14 @@ const LOCALES = {
         kinds: { '台词': '台詞', '物品': '物品', '数字': '数字', '称呼': '呼び方', '约定': '約束', '伏笔': '伏線', '心愿': '願い', '推测': '推測' },
         closedKind: (k) => `${k}·回収済み`,
         quote: '｜原文どおり:', lit: '｜ユーザーが近いうちに回収するつもり', ask: (n) => `｜#${n} で回収済みかもしれない:`,
+        dueLeft: (n) => `｜約束の期日まで ${n} 日`, dueToday: '｜約束の期日は今日', duePast: (n) => `｜約束の期日を ${n} 日過ぎた`,
         headers: [
             [MEMORY_HEADER, 'これまでの物語の記憶(長期記憶と最近の記録)を時系列で示す。参照用であり、返答の中でこの記憶そのものを繰り返したり、言及したりしないこと。「どれくらい前」に触れるときは、現在の状況の日付と記録に記された日付の差から数え、印象で決めないこと。メッセージの数は日数ではなく、記録に同じ日と記された出来事は同じ日に起きたことである。'],
             [FACTS_HEADER, '以下の各項目はユーザー本人が確認したもので、物語が進んでも変わらない。以降の記憶や本文にこれと食い違う記述があれば、ここを優先すること。'],
             [PEOPLE_HEADER, '以下は人物たちの今の向きを示す。行動の一貫性を保つために使い、復唱しない。変化の理由を本文で説明しない。古い状態が今も続いているとは限らず、新しく起きたことを優先する。'],
             [RECALL_HEADER, '以下は今の展開に関わる過去の記録で、当時の細部を残している。思い出すための参考であり、復唱しない。'],
             [EXCERPT_LABEL, '  当時の本文:'],
-            [THREAD_HEADER, '以下は物語に張られた線である。まだ明かされていないものは必要なときにつなげるためのもので、回収を急がず、一度の返答でまとめて回収しないこと。「原文どおり」や当時の本文が付いたものは、直接引用するときは一字一句そのまま使い、踏まえるだけのときも品物・数字・細部を正確に合わせること。「ユーザーが近いうちに回収するつもり」とあるものは、今の場面と時機が自然に合うときだけつなげ、まだその時でなければ触れず、そのために時間を飛ばさないこと。「回収済み」や「で回収済みかもしれない」とあるものはすでに起きた出来事であり、前後の一貫性を保つためだけに使い、もう一度書かないこと。'],
+            [THREAD_HEADER, '以下は物語に張られた線である。まだ明かされていないものは必要なときにつなげるためのもので、回収を急がず、一度の返答でまとめて回収しないこと。「原文どおり」や当時の本文が付いたものは、直接引用するときは一字一句そのまま使い、踏まえるだけのときも品物・数字・細部を正確に合わせること。「ユーザーが近いうちに回収するつもり」とあるものは、今の場面と時機が自然に合うときだけつなげ、まだその時でなければ触れず、そのために時間を飛ばさないこと。「回収済み」や「で回収済みかもしれない」とあるものはすでに起きた出来事であり、前後の一貫性を保つためだけに使い、もう一度書かないこと。約束の期日の印は時間の感覚をつかむためだけのもので、登場人物に日数を口にさせないこと。近づいたら自然に気にかけてよいが、最近触れたばかりか場面に合わなければ触れない。当日も場面が許すときだけ進め、無理に場面を変えず、登場人物の代わりに決めないこと。期日を過ぎて果たされていないものに理由を作らないこと。日数は直前の記録までの計算で、最新のやり取りで時間が飛んでいるか約束の場に向かっているなら、最新のやり取りを優先する。'],
         ],
         origin: '｜由来:', itemNow: '｜現状:', unconfirmed: '（未確認）',
         lean: '傾向$1', current: '現在$1', cause: '経緯$1', present: 'その場にいる人物$1', looks: '特徴$1', calls: '呼び方$1',
@@ -290,13 +308,14 @@ const LOCALES = {
         kinds: { '台词': 'Line', '物品': 'Item', '数字': 'Number', '称呼': 'Form of address', '约定': 'Promise', '伏笔': 'Foreshadowing', '心愿': 'Wish', '推测': 'Speculation' },
         closedKind: (k) => `${k}, resolved`,
         quote: ' | Exact words: ', lit: ' | The user plans to resolve this soon', ask: (n) => ` | May already have been resolved at #${n}: `,
+        dueLeft: (n) => ` | Due in ${n} day${n === '1' ? '' : 's'}`, dueToday: ' | Due today', duePast: (n) => ` | Due date passed ${n} day${n === '1' ? '' : 's'} ago`,
         headers: [
             [MEMORY_HEADER, 'Below is the memory of the story so far (long-term memory and recent records), in chronological order. It is for reference only; do not repeat it or mention the memory itself in your reply. When something is described as "how long ago", subtract the date on the record from the date in the current state; do not go by impression. The number of messages is not a number of days, and events marked with the same date on the records happened on the same day.'],
             [FACTS_HEADER, 'Each item below was confirmed by the user in person and does not change with the story. If the memory or text below says anything that conflicts with it, this takes precedence.'],
             [PEOPLE_HEADER, 'Below is where each character is currently heading, to keep their behavior consistent. Do not repeat it, and do not explain the reasons for a change in the prose. An older state may no longer hold; what happened most recently takes precedence.'],
             [RECALL_HEADER, 'Below are earlier records related to the current scene, kept with their original details. They are for recollection only; do not repeat them.'],
             [EXCERPT_LABEL, '  Original text: '],
-            [THREAD_HEADER, 'Below are threads planted in the story. The open ones are here so you can pick them up when it fits; do not rush to resolve them, and do not resolve several in a single reply. Where an entry carries "Exact words" or the original text, quote it word for word when quoting directly, and match its objects, numbers and details when only alluding to it. Entries marked "The user plans to resolve this soon" should be picked up only when the current scene and timing naturally fit; if the moment has not come, leave them unmentioned and do not skip time for their sake. Entries marked "resolved" or "may already have been resolved" have already happened; use them only to stay consistent and do not write them again.'],
+            [THREAD_HEADER, 'Below are threads planted in the story. The open ones are here so you can pick them up when it fits; do not rush to resolve them, and do not resolve several in a single reply. Where an entry carries "Exact words" or the original text, quote it word for word when quoting directly, and match its objects, numbers and details when only alluding to it. Entries marked "The user plans to resolve this soon" should be picked up only when the current scene and timing naturally fit; if the moment has not come, leave them unmentioned and do not skip time for their sake. Entries marked "resolved" or "may already have been resolved" have already happened; use them only to stay consistent and do not write them again. Due-date tags are only a sense of timing; do not have characters say the number of days. As the day nears, characters may naturally have it on their mind, but skip it if it came up recently or does not fit the scene. On the day, move it forward only if the scene allows; do not force a scene change or decide for the characters. If a due date passed unfulfilled, do not invent a reason. Day counts run only to the last record; if the latest messages have skipped ahead in time or are already on the way to keep it, the latest messages take precedence.'],
         ],
         origin: ' | Origin: ', itemNow: ' | Now: ', unconfirmed: ' (unconfirmed)',
         lean: 'Tendency: ', current: 'Currently: ', cause: 'Reason: ', present: 'Present: ', looks: 'Features: ', calls: 'Forms of address: ',
@@ -310,6 +329,9 @@ const DATE_MARK_RE = new RegExp(`^(· (?:#\\d+(?:–\\d+)? )?)〔([^〕\\n]*?)(�
 // 类别标签:`[伏笔] ` 或收好的线 `[伏笔·已收] `
 const KIND_RE = new RegExp(`^\\[(${Object.keys(LOCALES.ja.kinds).join('|')})(·${THREAD_CLOSED_MARK})?\\] `, 'gm');
 const THREAD_ASK_RE = /｜可能已在 #(\d+) 收过:/g;
+// 约期标签:和 THREAD_DUE_*_LABEL 的写法一一对应
+const THREAD_DUE_LEFT_RE = /｜距约期 (\d+) 天/g;
+const THREAD_DUE_PAST_RE = /｜约期已过 (\d+) 天/g;
 
 /**
  * 注入文本的标签换成记录语言的写法(记录语言为中文时原样返回)。存档和解析仍用中文标签,这里只改交给主模型的那份文本。
@@ -326,6 +348,7 @@ export function localizeInjection(text, lang) {
         .replace(KIND_RE, (m, k, closed) => `[${closed ? L.closedKind(L.kinds[k]) : L.kinds[k]}] `)
         .replace(/｜来历:/g, L.origin).replace(/｜现状:/g, L.itemNow).replace(/（未证实）$/gm, L.unconfirmed)
         .split(THREAD_QUOTE_LABEL).join(L.quote).split(THREAD_LIT_LABEL).join(L.lit).replace(THREAD_ASK_RE, (m, n) => L.ask(n))
+        .replace(THREAD_DUE_LEFT_RE, (m, n) => L.dueLeft(n)).replace(THREAD_DUE_PAST_RE, (m, n) => L.duePast(n)).split(THREAD_DUE_TODAY_LABEL).join(L.dueToday)
         .replace(label('倾向'), L.lean).replace(label('当前'), L.current).replace(label('来由'), L.cause)
         .replace(label('特征'), L.looks).replace(label('称呼'), L.calls)
         .replace(DATE_MARK_RE, (m, head, date, same) => {

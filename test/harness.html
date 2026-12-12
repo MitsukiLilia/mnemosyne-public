@@ -1037,12 +1037,12 @@ T('T16 注入:锚点筛选与预算顺序', async () => {
     v = inject.refreshInject(ctxNow());
     check('T16.8 预算充足:全部注入', v.includes('## 近期记录') && v.includes('物品填充39') && v.includes('物品丙'));
     const full = v.length;
-    S({ injectBudgetRatio: 0.03 });
+    S({ injectBudgetRatio: 0.045 }); // v0.9.0:线一节的说明多了约期一句(不被裁),预算相应放宽一点
     v = inject.refreshInject(ctxNow());
     check('T16.9 预算紧:先丢札记(近期记录没了)', !v.includes('## 近期记录'), v.slice(0, 80));
     check('T16.10 再紧:丢最旧的非伏笔锚点,留下最新的', !v.includes('物品丙') && v.includes('物品填充39') && v.length < full, `len=${v.length}`);
     check('T16.11 伏笔与分节不裁', v.includes('[伏笔] 伏笔甲') && v.includes('前情正文'));
-    S({ injectBudgetRatio: 0.03 }); // v0.8.0:线一节多了一段说明且不被裁,太紧时锚点会全部被裁掉,这里放宽一点看「先丢最旧的」
+    S({ injectBudgetRatio: 0.045 }); // v0.8.0:线一节多了一段说明且不被裁(v0.9.0 又多了约期一句,0.03 → 0.045),太紧时锚点会全部被裁掉,这里放宽一点看「先丢最旧的」
     v = inject.refreshInject(ctxNow());
     check('T16.12 预算更紧:分节与线(伏笔、约定)保住,最旧的锚点先没', v.includes('前情正文') && v.includes('伏笔甲') && v.includes('约定乙') && !v.includes('物品填充00') && v.includes('物品填充39'), v); // v0.8.0:约定是线,和伏笔一样不被裁
     S({ injectBudgetRatio: 0.25 });
@@ -4222,6 +4222,258 @@ T('T87 长期记忆页:快跳标签、每节各自的笔与互斥、保存走原
     if (sroot().querySelector('[data-action="toggle-retired"]')?.getAttribute('aria-expanded') !== 'true') await clickBtn('[data-action="toggle-retired"]');
     const offKinds = [...sroot().querySelectorAll('.mn-anchor-off .mn-tag')].map(x => x.textContent);
     check('T87.24 已撤下的列表里同样不列三类(收好的线在伏笔页)', offKinds.join() === '推测' && sroot().querySelector('[data-action="toggle-retired"]').textContent.includes('已撤下 1 条') && Object.keys(data().memory.retired).length === 2, offKinds.join());
+    api.panel.close();
+});
+
+// ════════ v0.9.0:线有了故事里的时间——札记的 gap、故事第几天、约定的 due、临近自动带上、停自动 ════════
+
+T('T88 札记的 gap:规范化、提示词、落库、提取模式不带、重写', async () => {
+    const n = recorder.normalizeCapsules;
+    const one = (extra) => n({ capsules: [{ rounds: [1], title: 't', text: 'x', date: '8月1日', ...extra }] }, 1, 5)[0];
+    eq('T88.1 整数照收', one({ gap: 3 }).gap, 3);
+    eq('T88.2 同一天写 0', one({ gap: 0 }).gap, 0);
+    eq('T88.3 字符串数字也认', one({ gap: '2' }).gap, 2);
+    check('T88.4 负数、小数、超上限、null、缺失、乱写一律 null', [one({ gap: -1 }), one({ gap: 1.5 }), one({ gap: 36501 }), one({ gap: null }), one({}), one({ gap: '三天' }), one({ gap: '-2' })].every(x => x.gap === null));
+    eq('T88.5 上限 36500 本身可以', one({ gap: 36500 }).gap, 36500);
+    eq('T88.6 这条没有 date:gap 丢掉', one({ date: '', gap: 2 }).gap, null);
+    const sys = promptsMod.capsulePrompt(5);
+    check('T88.7 提示词:第 10 条有 gap、「前一条记录」的指代、null 的情形、示例 "gap":0', sys.includes('10. date、dateSaid 与 gap') && sys.includes('gap:这条记录的 date 比前一条记录的 date 晚几天,整数,同一天写 0')
+        && sys.includes('capsules 里的第一条,前一条就是用户消息里「上一段记录结束时」那一条') && sys.includes('gap 给 null') && sys.includes('"dateSaid":"","gap":0,"points"'));
+    // 落库:有整数才存
+    await resetWorld({ reserve: 3, batchMaxRounds: 12 }); S({ autoRecord: false });
+    fx.capsExtra = (grp) => ({ date: `8月${grp[0].n}日`, gap: grp[0].n === 1 ? null : (grp[0].n === 3 ? '三天' : 1) });
+    await loadHistory(6); await backfillAll();
+    const caps = data().capsules;
+    check('T88.8 落库:有整数的存 cap.gap,null 和乱写的不存这个字段', caps.length >= 3 && !('gap' in caps[0]) && caps[1].gap === 1 && !('gap' in caps[2]), JSON.stringify(caps.map(c => c.gap)));
+    // 提取模式:不调模型,没有 gap
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    for (let k = 1; k <= 6; k++) { pushFloor(true, k); pushFloor(false, k, `<summary>第${k}件事发生了。</summary>`); }
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'x');
+    recorder.setSource(ctxNow(), { mode: 'extract', rule: { type: 'tag', tag: 'summary' } });
+    await backfillAll();
+    check('T88.9 提取模式:札记没有 date 也没有 gap', data().capsules.length > 0 && data().capsules.every(c => !c.date && !('gap' in c)));
+    const ec = data().capsules[1];
+    ec.date = '8月2日'; ec.gap = 1;
+    const er = await recorder.rewriteCapsule(ctxNow(), ec.id);
+    check('T88.10 提取模式重写:date 和 gap 一并删掉', er?.ok && !ec.date && !('gap' in ec), JSON.stringify(er));
+    // 重写:几条合成一则时 gap 相加,前面各条约定的 due 换算到最后一条的 date
+    await resetWorld({ reserve: 3, batchMaxRounds: 12 }); S({ autoRecord: false });
+    fx.mergePairs = true;
+    await loadHistory(8); await backfillAll();
+    const two = data().capsules.find(c => c !== data().capsules[0] && idxOfCap(c).ti - idxOfCap(c).fi >= 3);
+    fx.mergePairs = false;
+    fx.capsExtra = (grp) => (grp[0].n === 1 ? { date: '8月3日', gap: 1 } : { date: '8月5日', gap: 2 });
+    fx.pointsFn = (grp) => (grp[0].n === 1 ? [{ k: '约定', t: '五天后去车站', key: '车站', due: 5 }, { k: '约定', t: '明天修好怀表', key: '怀表', due: 1 }] : [{ k: '约定', t: '明天去灯塔', key: '灯塔', due: 1 }]);
+    const rr = await recorder.rewriteCapsule(ctxNow(), two.id);
+    const dues = Object.fromEntries(two.points.map(p => [p.t, p.due]));
+    check('T88.11 重写合成一则:date 用最后一条,gap = 各条之和', rr?.ok && two.date === '8月5日' && two.gap === 3, JSON.stringify({ rr, date: two.date, gap: two.gap }));
+    check('T88.12 重写合成一则:前面一条的 due 减去后面的 gap(5 − 2 = 3),换算后在 date 之前的丢掉,最后一条的原样', dues['五天后去车站'] === 3 && dues['明天修好怀表'] === undefined && dues['明天去灯塔'] === 1, JSON.stringify(dues));
+    fx.capsExtra = (grp) => (grp[0].n === 1 ? { date: '8月3日', gap: 1 } : { date: '8月5日' });
+    await recorder.rewriteCapsule(ctxNow(), two.id);
+    check('T88.13 有一条缺 gap:整则不存 gap,前面各条的 due 算不出、丢掉', !('gap' in two) && two.points.find(p => p.t === '五天后去车站')?.due === undefined && two.points.find(p => p.t === '明天去灯塔')?.due === 1, JSON.stringify(two.points));
+});
+
+T('T89 故事第几天:累加、兜底同日期、断段、无 date 跳过、「现在」随删除退回', async () => {
+    const cap = (date, gap) => ({ id: 'x' + Math.random(), ...(date ? { date } : {}), ...(gap !== undefined ? { gap } : {}), points: [] });
+    const A = cap('8月1日', 5), B = cap('8月3日', 2), C = cap(''), D = cap('8月3日'), E = cap('8月4日', 1), F = cap('9月1日'), G = cap('9月2日', 1);
+    const dd = { capsules: [A, B, C, D, E, F, G] };
+    let sd = memMod.storyDays(dd);
+    const at = (c) => JSON.stringify(sd.of.get(c) || null);
+    check('T89.1 第一则有 date 的开一段 day 0(自己的 gap 不算);有 gap 的累加', at(A) === '{"seg":0,"day":0}' && at(B) === '{"seg":0,"day":2}', at(A) + at(B));
+    check('T89.2 没有 date 的跳过,不打断前后', !sd.of.has(C));
+    eq('T89.3 没有 gap 但日期文字和上一则有 date 的相同:同段、同一天', at(D), '{"seg":0,"day":2}');
+    eq('T89.4 接着累加', at(E), '{"seg":0,"day":3}');
+    eq('T89.5 没有 gap 且日期不同:另开一段 day 0', at(F), '{"seg":1,"day":0}');
+    check('T89.6 现在 = 最后一则有 day 的', at(G) === '{"seg":1,"day":1}' && JSON.stringify(sd.now) === '{"seg":1,"day":1}');
+    check('T89.7 同段才能相减,不同段 = 不知道', memMod.dayDiff(sd.of.get(B), sd.of.get(E)) === 1 && memMod.dayDiff(sd.of.get(B), sd.of.get(G)) === null && memMod.dayDiff(null, sd.of.get(G)) === null);
+    dd.capsules.pop();
+    sd = memMod.storyDays(dd);
+    eq('T89.8 删掉末尾札记:「现在」退回', JSON.stringify(sd.now), '{"seg":1,"day":0}');
+    dd.capsules.pop();
+    sd = memMod.storyDays(dd);
+    eq('T89.9 再删一则:回到上一段', JSON.stringify(sd.now), '{"seg":0,"day":3}');
+    check('T89.10 没有任何 date:now 为 null,不报错', memMod.storyDays({ capsules: [cap(''), cap('')] }).now === null && memMod.storyDays(null).now === null);
+    check('T89.11 gap 不是非负整数(旧数据、手改坏了)当没有:走兜底', JSON.stringify(memMod.storyDays({ capsules: [cap('8月1日'), cap('8月2日', -1)] }).now) === '{"seg":1,"day":0}');
+});
+
+T('T90 约定的 due:只认约定、无 date 丢掉、left 的三种情况、不同段不知道', async () => {
+    const np = memMod.normalizePoints;
+    const pts = np([{ k: '约定', t: 'a', due: 3 }, { k: '约定', t: 'b', due: '4' }, { k: '约定', t: 'c', due: -1 }, { k: '约定', t: 'd', due: 3651 }, { k: '伏笔', t: 'e', due: 2 }, { k: '心愿', t: 'f', due: 2 }, { k: '约定', t: 'g', due: 3650 }, { k: '物品', t: 'h', due: 2 }], 5);
+    eq('T90.1 规范化:约定的非负整数(字符串也认)、上限 3650;负数、超上限、其他类别都丢', JSON.stringify(pts.map(p => p.due ?? null)), '[3,4,null,null,null,null,3650,null]');
+    const n = recorder.normalizeCapsules;
+    const got = n({ capsules: [{ rounds: [1], title: 't', text: 'x', date: '', points: [{ k: '约定', t: '明天见', key: '', due: 1 }] }, { rounds: [2], title: 't', text: 'y', date: '8月1日', points: [{ k: '约定', t: '后天见', key: '', due: 2 }] }] }, 2, 5);
+    check('T90.2 这条记录没有 date:约定的 due 丢掉;有 date 的留着', got[0].points[0].due === undefined && got[1].points[0].due === 2, JSON.stringify(got.map(x => x.points)));
+    const sys = promptsMod.capsulePrompt(5);
+    check('T90.3 提示词:约定的 due 说明(能定位的时间才给、date 留空不给、伏笔心愿不给)', sys.includes('约定可以多一个 due 字段(整数):以这条记录的 date 为基准,约好的那一天在几天之后,约在当天写 0') && sys.includes('「以后」「总有一天」「有空的时候」不给') && sys.includes('这条记录的 date 留空时不给') && sys.includes('伏笔、心愿不给 due'));
+    // 落库:带 date 的札记存 due,不带的不存
+    await resetWorld({ reserve: 3, batchMaxRounds: 12 }); S({ autoRecord: false });
+    fx.capsExtra = (grp) => (grp[0].n === 2 ? {} : { date: `8月${grp[0].n}日`, gap: 1 });
+    fx.pointsFn = (grp) => [{ k: '约定', t: `约定${grp[0].n}`, key: '', due: 2 }, { k: '伏笔', t: `伏笔${grp[0].n}`, key: '', due: 2 }];
+    await loadHistory(6); await backfillAll();
+    const caps = data().capsules;
+    check('T90.4 落库:有 date 的札记里约定存 due,伏笔不存;没有 date 的札记不存', caps[0].points[0].due === 2 && !('due' in caps[0].points[1]) && !('due' in caps[1].points[0]), JSON.stringify(caps.slice(0, 2).map(c => c.points)));
+    // left
+    const mkp = (c, due) => ({ id: `${c.id}:0`, k: '约定', t: '去车站', key: '车站', ...(due !== undefined ? { due } : {}), at: 'f1' });
+    const c1 = { id: 'k1', date: '8月1日', points: [] }, c2 = { id: 'k2', date: '8月3日', gap: 2, points: [] };
+    c1.points = [mkp(c1, 5)];
+    const dd = { capsules: [c1, c2] };
+    const th = () => memMod.openThreads(dd)[0];
+    check('T90.5 还有几天:born 0 + due 5 − 现在 2 = 3;算临近', th().left === 3 && th().due === 5 && th().soon === true && JSON.stringify(th().born) === '{"seg":0,"day":0}');
+    c2.gap = 5;
+    check('T90.6 就是今天:left 0,临近', th().left === 0 && th().soon);
+    c2.gap = 8;
+    check('T90.7 过了几天:left −3,不算临近', th().left === -3 && !th().soon);
+    c2.gap = 1;
+    check('T90.8 还有 4 天:不算临近(只到 3 天)', th().left === 4 && !th().soon && memMod.THREAD_SOON_DAYS === 3);
+    delete c2.gap;
+    check('T90.9 不同段(第二则没有 gap、日期不同):不知道', th().left === null && !th().soon && th().due === 5);
+    c2.gap = 1; delete c1.date;
+    check('T90.10 来源札记没有 date(born 为 null):不知道', th().born === null && th().left === null);
+    c1.date = '8月1日'; c1.points[0].k = '伏笔';
+    check('T90.11 不是约定:没有 due、不算临近', th().due === null && th().left === null && !th().soon);
+});
+
+// 注入用:threadWorld 的札记都记成同一天,c3 之后那则(没折叠)放一条约定
+async function dueWorld() {
+    const w = await threadWorld();
+    const { d } = w;
+    d.capsules.forEach(c => { c.date = '8月1日'; });
+    const c5 = d.capsules.find(c => !c.folded);
+    c5.points = [{ id: `${c5.id}:0`, k: '约定', t: '周末去车站', key: '周末车站', due: 2, at: c5.toId }];
+    return { ...w, c5, P: `${c5.id}:0` };
+}
+
+T('T91 注入:临近的约定自动带上、不占点亮名额、标签;停自动;过期;点亮 + 临近;三语', async () => {
+    const { d, c0, c5, P } = await dueWorld();
+    const ctx = ctxNow();
+    const L = c0.points[0].id;
+    let v = inject.refreshInject(ctx);
+    let st = inject.injectStats.last.threads;
+    check('T91.1 临近的约定:来源札记没折叠、没有原话也写进注入,行尾「距约期 2 天」', v.includes('[约定] 周末去车站｜距约期 2 天\n') && st.open.includes(P) && !c5.folded, v.split('## 伏笔与约定')[1]?.slice(0, 600));
+    check('T91.2 不占常驻名额:常驻 15 条照旧,临近的另算', st.open.length === 16 && st.idle === 7, JSON.stringify(st));
+    eq('T91.3 不占点亮名额:还能点亮 3 条', [L, `${c0.id}:10`, `${c0.id}:11`].map(id => threadsMod.setThreadLit(ctx, id, true)).join(), 'true,true,true');
+    check('T91.4 自动带上不是点亮:不在 threadLit 里,行里没有「用户打算近期回收」', !memMod.litIds(d).includes(P) && !inject.refreshInject(ctx).includes('周末去车站｜用户打算近期回收'));
+    [L, `${c0.id}:10`, `${c0.id}:11`].forEach(id => threadsMod.setThreadLit(ctx, id, false));
+    c5.points[0].due = 0;
+    v = inject.refreshInject(ctx);
+    check('T91.5 就是今天:「今日约期」', v.includes('[约定] 周末去车站｜今日约期\n'));
+    // 停自动:不自动带上,也不写天数
+    eq('T91.6 停自动', threadsMod.setThreadSoonOff(ctx, P, true), true);
+    v = inject.refreshInject(ctx);
+    check('T91.7 停自动:存进 data.threadSoonOff;没折叠的那条不再写进注入,openThreads 里 soon = false', JSON.stringify(d.threadSoonOff) === JSON.stringify([P]) && !v.includes('周末去车站') && !memMod.openThreads(d).find(t => t.id === P).soon);
+    c5.folded = true;
+    v = inject.refreshInject(ctx);
+    check('T91.8 停自动 + 已折叠:照普通的线参加排名,写出来时不带任何天数', /\[约定\] 周末去车站(\n|$)/.test(v) && !v.includes('周末去车站｜'), v.split('## 伏笔与约定')[1]?.slice(0, 600));
+    eq('T91.9 恢复自动', threadsMod.setThreadSoonOff(ctx, P, false), true);
+    check('T91.10 恢复后 threadSoonOff 清掉,又带上「今日约期」', d.threadSoonOff === undefined && inject.refreshInject(ctx).includes('[约定] 周末去车站｜今日约期'));
+    c5.folded = false;
+    // 过了日子:不再自动带上;折叠后照普通排名,写「约期已过 N 天」
+    const last = d.capsules[d.capsules.length - 1];
+    last.date = '8月4日'; last.gap = 3;
+    v = inject.refreshInject(ctx);
+    check('T91.11 过了约期(没折叠):不再自动带上', !v.includes('周末去车站') && memMod.openThreads(d).find(t => t.id === P).left === -3);
+    c5.folded = true;
+    v = inject.refreshInject(ctx);
+    check('T91.12 过了约期(已折叠):照常排名,行尾「约期已过 3 天」', v.includes('[约定] 周末去车站｜约期已过 3 天'), v.split('## 伏笔与约定')[1]?.slice(0, 600));
+    // 还没临近的约定照常排名,写进注入时同样带天数
+    c5.points[0].due = 10;
+    v = inject.refreshInject(ctx);
+    check('T91.13 没临近的约定(已折叠):照常排名,行尾「距约期 7 天」,不算自动带上', v.includes('[约定] 周末去车站｜距约期 7 天') && !memMod.openThreads(d).find(t => t.id === P).soon);
+    // 手动点亮 + 临近:照点亮的写法,只多天数标签
+    c5.points[0].due = 4;
+    threadsMod.setThreadLit(ctx, P, true);
+    v = inject.refreshInject(ctx);
+    check('T91.14 手动点亮 + 临近:「用户打算近期回收」之后多一个「距约期 1 天」,不另加别的', v.includes('[约定] 周末去车站｜用户打算近期回收｜距约期 1 天'), v.split('## 伏笔与约定')[1]?.slice(0, 600));
+    threadsMod.setThreadSoonOff(ctx, P, true);
+    v = inject.refreshInject(ctx);
+    check('T91.15 手动点亮 + 停自动:照点亮的写,不写天数', /\[约定\] 周末去车站｜用户打算近期回收(\n|$)/.test(v));
+    threadsMod.setThreadSoonOff(ctx, P, false);
+    // 三语
+    S({ recordLang: 'ja' }); v = inject.refreshInject(ctx);
+    check('T91.16 日语:约期标签换成日语', v.includes('[約束] 周末去车站｜ユーザーが近いうちに回収するつもり｜約束の期日まで 1 日') && !v.includes('距约期'), v.split('## 伏線と約束')[1]?.slice(0, 400));
+    S({ recordLang: 'en' }); v = inject.refreshInject(ctx);
+    check('T91.17 英语:约期标签换成英语', v.includes('[Promise] 周末去车站 | The user plans to resolve this soon | Due in 1 day\n') && !v.includes('距约期'), v.split('## Open Threads and Promises')[1]?.slice(0, 400));
+    threadsMod.setThreadLit(ctx, P, false);
+    c5.points[0].due = 3; // left 0
+    S({ recordLang: 'ja' }); v = inject.refreshInject(ctx);
+    const jaToday = v.includes('[約束] 周末去车站｜約束の期日は今日');
+    S({ recordLang: 'en' }); v = inject.refreshInject(ctx);
+    const enToday = v.includes('[Promise] 周末去车站 | Due today');
+    c5.points[0].due = 1; // left −2
+    S({ recordLang: 'ja' }); v = inject.refreshInject(ctx);
+    const jaPast = v.includes('[約束] 周末去车站｜約束の期日を 2 日過ぎた');
+    S({ recordLang: 'en' }); v = inject.refreshInject(ctx);
+    const enPast = v.includes('[Promise] 周末去车站 | Due date passed 2 days ago');
+    check('T91.18 今日、已过两种标签在日语、英语里也都换了', jaToday && enToday && jaPast && enPast, JSON.stringify({ jaToday, enToday, jaPast, enPast }));
+    check('T91.19 三语的说明都补了约期一句', promptsMod.THREAD_HEADER.includes('带约期标签的') && inject.refreshInject(ctx).includes('Due-date tags are only a sense of timing') && (S({ recordLang: 'ja' }), inject.refreshInject(ctx).includes('約束の期日の印は時間の感覚をつかむためだけのもの')));
+    S({ recordLang: 'zh' });
+    // 清理:收好的、删掉的约定从 threadSoonOff 里清掉
+    c5.points[0].due = 4;
+    threadsMod.setThreadSoonOff(ctx, P, true);
+    threadsMod.closeThread(ctx, P);
+    check('T91.20 停自动的约定收好后,threadSoonOff 跟着清掉', d.threadSoonOff === undefined);
+    eq('T91.21 停自动只认没收的约定', [threadsMod.setThreadSoonOff(ctx, P, true), threadsMod.setThreadSoonOff(ctx, `${c0.id}:10`, true)].join(), 'false,false');
+    threadsMod.reopenThread(ctx, P);
+    d.threadSoonOff = [P, '不存在:1'];
+    memMod.pruneThreadLit(d);
+    eq('T91.22 已删的 id 和点亮一样清掉', JSON.stringify(d.threadSoonOff), JSON.stringify([P]));
+});
+
+T('T92 伏笔页:日期与相对天数、约期、「临近·自动带上」/「已停自动」、排序、页顶说明', async () => {
+    const { d, c0, c5, P } = await dueWorld();
+    const ctx = ctxNow();
+    const L = c0.points[0].id;
+    const last = d.capsules[d.capsules.length - 1];
+    last.gap = 0; // 同一天
+    const LAST = `${last.id}:0`; // 最新一则里的一条伏笔:最近活动比 P 新,用来看排序
+    last.points = [{ id: LAST, k: '伏笔', t: '灯塔的钥匙', key: '钥匙', at: last.toId }];
+    api.panel.open('threads'); api.panel.renderNow();
+    const row = (id) => sroot().querySelector(`.mn-th-row[data-thread="${id}"]`);
+    const meta = (id) => row(id)?.querySelector('.mn-th-meta')?.textContent.replace(/\s+/g, ' ') || '';
+    check('T92.1 页顶说明补了半句', sroot().querySelector('.mn-th-lead').textContent.endsWith('约定说了日子的,临近时会自动带上。'));
+    check('T92.2 「埋于 #N」后面写日期,和现在同一天写「当天」;约定写「距约定还有 2 天」', meta(P).includes('8月1日（当天）') && meta(P).includes('· 距约定还有 2 天') && meta(P).indexOf('埋于') < meta(P).indexOf('8月1日'), meta(P));
+    const soonBtn = () => row(P).querySelector('[data-action="th-soon"]');
+    check('T92.3 右侧「临近·自动带上」,图标是 svg,和点亮按钮是两个东西', soonBtn()?.textContent === '临近·自动带上' && !!soonBtn().querySelector('svg') && !soonBtn().classList.contains('mn-th-light') && !!row(P).querySelector('.mn-th-light') && soonBtn().getAttribute('aria-pressed') === 'false');
+    const order = () => [...sroot().querySelectorAll('.mn-th-list > .mn-th-row')].map(r => r.dataset.thread);
+    threadsMod.setThreadLit(ctx, L, true); api.panel.renderNow();
+    check('T92.4 排序:点亮的 > 临近且没停的 > 其余(哪怕其余的最近活动更新)', order()[0] === L && order()[1] === P && order()[2] === LAST, JSON.stringify(order().slice(0, 3)));
+    check('T92.5 点亮的不显示这个标记', !row(L).querySelector('[data-action="th-soon"]'));
+    await clickBtn(`[data-action="th-soon"][data-id="${P}"]`);
+    check('T92.6 点它:写进 threadSoonOff,标记变「已停自动」,行上不显示约期', JSON.stringify(d.threadSoonOff) === JSON.stringify([P]) && soonBtn()?.textContent === '已停自动' && soonBtn().classList.contains('off') && !meta(P).includes('距约定') && meta(P).includes('8月1日（当天）'), meta(P));
+    check('T92.7 停了的不再排在临近那一档,回到按最近活动排', order()[1] === LAST && order()[2] === P, JSON.stringify(order().slice(0, 3)));
+    await clickBtn(`[data-action="th-soon"][data-id="${P}"]`);
+    check('T92.8 再点:恢复自动', d.threadSoonOff === undefined && soonBtn()?.textContent === '临近·自动带上');
+    // 相对天数、已过、没临近不显示标记
+    last.date = '8月6日'; last.gap = 5; api.panel.renderNow();
+    check('T92.9 现在晚了 5 天:「8月1日(5 天前)」「约定已过 3 天」;过期的不显示标记', meta(P).includes('8月1日（5 天前）') && meta(P).includes('· 约定已过 3 天') && !soonBtn(), meta(P));
+    c5.points[0].due = 9; api.panel.renderNow();
+    check('T92.10 还有 4 天:「距约定还有 4 天」,没临近不显示标记', meta(P).includes('· 距约定还有 4 天') && !soonBtn());
+    c5.points[0].due = 5; api.panel.renderNow();
+    check('T92.11 就是今天:「约定就是今天」,显示标记', meta(P).includes('· 约定就是今天') && soonBtn()?.textContent === '临近·自动带上');
+    threadsMod.setThreadSoonOff(ctx, P, true); c5.points[0].due = 30; api.panel.renderNow();
+    check('T92.12 停了的不论是否临近都显示「已停自动」', soonBtn()?.textContent === '已停自动');
+    threadsMod.setThreadSoonOff(ctx, P, false);
+    delete last.gap; api.panel.renderNow();
+    check('T92.13 不同段(算不出离现在几天):日期不带括号,约定写「当时约了 30 天后」', meta(P).includes('8月1日') && !meta(P).includes('8月1日（') && meta(P).includes('· 当时约了 30 天后'), meta(P));
+    check('T92.14 不是约定的线没有约期、没有标记', !meta(L).includes('约定还') && !row(`${c0.id}:10`)?.querySelector('[data-action="th-soon"]'));
+    threadsMod.setThreadLit(ctx, L, false);
+    api.panel.close();
+});
+
+T('T93 旧数据(没有 gap、没有 due)照常读,行为和 v0.8.0 一致', async () => {
+    const DUE_RE = /｜距约期|｜今日约期|｜约期已过/; // 说明里也有「约期」二字,只认行尾标签
+    const { d } = await threadWorld();
+    const ctx = ctxNow();
+    let err = null, v = '';
+    try { v = inject.refreshInject(ctx); } catch (e) { err = e; }
+    const st = inject.injectStats.last.threads;
+    check('T93.1 没有日期:不报错,不写任何天数,常驻/久未提起和原来一样', !err && !DUE_RE.test(v) && st.open.length === 15 && st.idle === 7 && memMod.storyDays(d).now === null, String(err));
+    check('T93.2 每条线 born、left 为 null,不算临近', memMod.openThreads(d).every(t => t.born === null && t.left === null && t.soon === false && t.soonOff === false));
+    d.capsules.forEach((c, i) => { c.date = `8月${i + 1}日`; }); // 有日期、没有 gap:每则自成一段
+    v = inject.refreshInject(ctx);
+    check('T93.3 有日期没有 gap(旧札记):断成多段,不写天数', !DUE_RE.test(v) && new Set([...memMod.storyDays(d).of.values()].map(x => x.seg)).size === d.capsules.length);
+    api.panel.open('threads'); api.panel.renderNow();
+    check('T93.4 伏笔页:日期照写、没有括号,没有约期、没有「自动带上」标记', !sroot().querySelector('[data-action="th-soon"]') && !sroot().querySelector('.mn-th-due') && [...sroot().querySelectorAll('.mn-th-date')].every(x => !x.textContent.includes('（')));
     api.panel.close();
 });
 

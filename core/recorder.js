@@ -15,9 +15,9 @@ import {
 import { getSettings } from './settings.js';
 import { generateJson, llmOptsFrom } from './llm.js';
 import { cleanMessageText, ensureRegexEngine } from './purify.js';
-import { capsulePrompt } from './prompts.js';
+import { GAP_MAX, capsulePrompt } from './prompts.js';
 import {
-    factsOf, keysOf, normalizeCalls, normalizeConflicts, normalizeDate, normalizeKeys, normalizeLooks, normalizeNow, normalizePoints, normalizeShifts,
+    dayCount, factsOf, keysOf, normalizeCalls, normalizeConflicts, normalizeDate, normalizeKeys, normalizeLooks, normalizeNow, normalizePoints, normalizeShifts,
     applyThreadReports, openThreads, pruneThreadLit, threadLine, verifyQuotes,
 } from './memory.js';
 import { contextBlocks, dropAlertsOf, makeAlerts, pushAlerts } from './facts.js';
@@ -193,7 +193,10 @@ function buildBatchText(ctx, rounds, excludeTags, texts = roundTexts(ctx, rounds
 
 export { normalizePoints };
 
-/** 模型输出 → 规范化的 [{a,b,title,text,date,dateSaid,points,shifts,now,looks,calls,keys}](轮号 1 起,闭区间,互不重叠,按轮号排序)。 */
+/**
+ * 模型输出 → 规范化的 [{a,b,title,text,date,dateSaid,gap,points,shifts,now,looks,calls,keys}](轮号 1 起,闭区间,互不重叠,按轮号排序)。
+ * gap = 离前一条记录隔几天(0～GAP_MAX 的整数,否则 null)。这条没有 date 时 gap 和约定的 due 都没有基准,一并丢掉。
+ */
 export function normalizeCapsules(parsed, n, maxPoints = 5) {
     const list = Array.isArray(parsed?.capsules) ? parsed.capsules : (Array.isArray(parsed) ? parsed : []);
     const used = new Set();
@@ -211,9 +214,12 @@ export function normalizeCapsules(parsed, n, maxPoints = 5) {
         const text = String(it?.text ?? '').trim();
         if (!text) return;
         for (let k = a; k <= b; k++) used.add(k);
+        const date = normalizeDate(it?.date);
+        const points = normalizePoints(it?.points, maxPoints);
+        if (!date) for (const p of points) delete p.due;
         out.push({
-            a, b, title: String(it?.title ?? '').trim(), text, date: normalizeDate(it?.date), dateSaid: normalizeDate(it?.dateSaid),
-            points: normalizePoints(it?.points, maxPoints), shifts: normalizeShifts(it?.shifts), now: normalizeNow(it?.now),
+            a, b, title: String(it?.title ?? '').trim(), text, date, dateSaid: normalizeDate(it?.dateSaid), gap: date ? dayCount(it?.gap, GAP_MAX) : null,
+            points, shifts: normalizeShifts(it?.shifts), now: normalizeNow(it?.now),
             looks: normalizeLooks(it?.looks), calls: normalizeCalls(it?.calls), keys: normalizeKeys(it?.keys),
         });
     });
@@ -221,9 +227,10 @@ export function normalizeCapsules(parsed, n, maxPoints = 5) {
     return out;
 }
 
-/** 必留点落库:补 id(`${札记id}:${序号}`)和来源楼 at(札记终点);物品带来历 d、线带原话 q(有才存)。 */
+/** 必留点落库:补 id(`${札记id}:${序号}`)和来源楼 at(札记终点);物品带来历 d、线带原话 q、约定带约期 due(有才存)。 */
 function stampPoints(cap, points) {
-    return points.map((p, i) => ({ id: `${cap.id}:${i}`, k: p.k, t: p.t, key: p.key, ...(p.d ? { d: p.d } : {}), ...(p.q ? { q: p.q } : {}), at: cap.toId }));
+    return points.map((p, i) => ({ id: `${cap.id}:${i}`, k: p.k, t: p.t, key: p.key, ...(p.d ? { d: p.d } : {}), ...(p.q ? { q: p.q } : {}),
+        ...(Number.isInteger(p.due) ? { due: p.due } : {}), at: cap.toId }));
 }
 
 const maxPointsOf = (settings) => Math.max(0, Math.min(10, Math.floor(Number(settings.maxPoints) || 0)));
@@ -410,6 +417,7 @@ async function recordBatch(ctx, rounds) {
         if (it.shifts.length) cap.shifts = it.shifts;
         if (it.now) cap.now = it.now;
         if (it.date) cap.date = it.date;                 // 故事内日期:没有就不存
+        if (it.gap !== null) cap.gap = it.gap;           // 离前一条记录隔几天:有整数才存(故事第几天由 storyDays 现算)
         if (it.looks.length) cap.looks = it.looks;       // 固定外貌、称呼:折叠时汇进人物块
         if (it.calls.length) cap.calls = it.calls;
         if (it.keys.length) cap.keys = it.keys; // 召回关键词:没有就不存(索引会用 points 的 key 兜底)
@@ -711,7 +719,7 @@ export async function rewriteCapsule(ctx, capId) {
             const pre = `${cap.id}:`;
             const mem = data.memory;
             for (const f of ['threadAsk', 'threadNo', 'threadMarks', 'threadEnd']) if (mem?.[f]) for (const id of Object.keys(mem[f])) if (id.startsWith(pre)) delete mem[f][id];
-            if (Array.isArray(data.threadLit)) { data.threadLit = data.threadLit.filter(id => !String(id).startsWith(pre)); if (!data.threadLit.length) delete data.threadLit; }
+            for (const f of ['threadLit', 'threadSoonOff']) if (Array.isArray(data[f])) { data[f] = data[f].filter(id => !String(id).startsWith(pre)); if (!data[f].length) delete data[f]; }
             pruneThreadLit(data);
         };
         if (src.mode === 'extract') { // 提取模式:先试着重新提取,取不到才走模型
@@ -725,7 +733,7 @@ export async function rewriteCapsule(ctx, capId) {
                 dropThreadState();
                 const pk = normalizeKeys(cap.points.flatMap(p => keysOf(p)));
                 if (pk.length) cap.keys = pk; else delete cap.keys;
-                delete cap.shifts; delete cap.now; delete cap.date; delete cap.looks; delete cap.calls; // 提取模式没有这些字段
+                delete cap.shifts; delete cap.now; delete cap.date; delete cap.gap; delete cap.looks; delete cap.calls; // 提取模式没有这些字段
                 dropAlertsOf(data, cap.id);
                 const clues = rounds.flatMap(r => roundClues(ctx, r, settings.excludeTags)).slice(0, 6);
                 if (clues.length) cap.clues = clues; else delete cap.clues;
@@ -744,6 +752,17 @@ export async function rewriteCapsule(ctx, capId) {
         const tokens = await countTokens(ctx, title ? `${title}:${text}` : text);
         if (!data.capsules.includes(cap)) return { skipped: 'stale' };
         cap.text = text; cap.title = title; cap.tokens = tokens; cap.ts = Date.now();
+        // 几条合成一则(date 取最后一条):前面各条约定的 due 以它自己的 date 为基准,减去它后面各条的 gap 换算过来;
+        // 中间缺 gap 算不出、或换算后已在这则的 date 之前的,丢掉 due。整则的 gap = 各条 gap 之和(缺一条就没有)。
+        let later = 0;
+        for (let j = items.length - 1; j >= 0; j--) {
+            for (const p of items[j].points) {
+                if (!Number.isInteger(p.due)) continue;
+                const v = later === null ? -1 : p.due - later;
+                if (v >= 0) p.due = v; else delete p.due;
+            }
+            later = later === null || items[j].gap === null ? null : later + items[j].gap;
+        }
         const pts = normalizePoints(items.flatMap(i => i.points), maxPoints);
         verifyQuotes(pts, texts.flat());
         cap.points = stampPoints(cap, pts);
@@ -754,6 +773,7 @@ export async function rewriteCapsule(ctx, capId) {
         if (now) cap.now = now; else delete cap.now;
         const date = items[items.length - 1].date;
         if (date) cap.date = date; else delete cap.date;
+        if (date && later !== null) cap.gap = later; else delete cap.gap;
         const looks = normalizeLooks(items.flatMap(i => i.looks));
         if (looks.length) cap.looks = looks; else delete cap.looks;
         const calls = normalizeCalls(items.flatMap(i => i.calls));

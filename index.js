@@ -18,7 +18,7 @@ import { ICON_MENU, ICON_CLOSE } from './ui/icons.js';
 import { openThreads, setThreadLit } from './core/threads.js';
 
 // 自报家门:排查「更新了却在跑旧码」时,控制台比对版本号即知真伪。
-export const MNEMO_VERSION = '0.8.0';
+export const MNEMO_VERSION = '0.9.0';
 globalThis.__MNEMO_VERSION = MNEMO_VERSION;
 console.info(`[Mnemosyne] v${MNEMO_VERSION} 已加载`);
 

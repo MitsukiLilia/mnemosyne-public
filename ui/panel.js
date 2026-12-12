@@ -2,7 +2,7 @@
 // 面板关着时不渲染、不订阅 DOM、不跑任何更新;状态变化通过 bus 订阅,开着才重绘(rAF 合并)。
 
 import { beginEvent, peekData, resolveCapsule, scheduleSave, summary } from '../core/state.js';
-import { DUP_RE, activeAnchors, alertsOf, asText, composeMemory, estimateTokens, factsOf, normalizeDate, pruneAlerts, retiredAnchors, sectionsFromText } from '../core/memory.js';
+import { DUP_RE, activeAnchors, alertsOf, asText, composeMemory, dayDiff, estimateTokens, factsOf, normalizeDate, pruneAlerts, retiredAnchors, sectionsFromText } from '../core/memory.js';
 import { adoptAlertDate, alertFloorNo, dismissAlert, setFacts } from '../core/facts.js';
 import { getSettings, saveSettings, currentPresetName, effectiveRecordLang, DEFAULT_SETTINGS } from '../core/settings.js';
 import { pushNotice, status, subscribe } from '../core/bus.js';
@@ -11,7 +11,7 @@ import { editableMemoryText, restoreAnchor, retireAnchor, saveMemoryText, undoFo
 import { reconcile, restoreAll } from '../core/hide.js';
 import { PART_KEYS, factsBlockText, injectStats, latestCapNow, refreshInject } from '../core/inject.js';
 import {
-    closeThread, closedThreads, confirmThread, denyThread, dropThread, isSetAside, isThreadKind, threadRanked, openThreads, pendingAskCount, reopenThread, setThreadLit,
+    closeThread, closedThreads, confirmThread, denyThread, dropThread, isSetAside, isThreadKind, threadRanked, openThreads, pendingAskCount, reopenThread, setThreadLit, setThreadSoonOff,
     splitIdleThreads, THREAD_KINDS, THREAD_LIT_MAX, threadActivity, threadExcerpts, threadFloor,
 } from '../core/threads.js';
 import { detectCandidates, isNameOk, sourceLabel, sourceOf } from '../core/extract.js';
@@ -624,13 +624,29 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         html += `<div class="mn-links mn-th-links"><button class="mn-link" data-action="th-pin" data-id="${esc(t.id)}">${I.ICON_PIN}<span>钉到事实</span></button><button class="mn-link" data-action="th-close" data-id="${esc(t.id)}">${I.ICON_CHECK}<span>标为已收</span></button><button class="mn-link" data-action="th-drop" data-id="${esc(t.id)}">${I.ICON_RETIRE}<span>不是伏笔</span></button></div>`;
         return html + '</div>';
     }
+    /** 「埋于 #N」后面的故事内日期:和「现在」同一段时括号里写相对时间;不同段(中间断了天数)只写日期。 */
+    function threadDate(t) {
+        const date = t.cap?.date;
+        if (!date) return '';
+        const d = dayDiff(t.born, t.now);
+        const rel = d === null || d < 0 ? '' : d === 0 ? '（当天）' : `（${d} 天前）`;
+        return `<span class="mn-th-date">${esc(date)}${rel}</span>`;
+    }
+    /** 约定的约期:算得出离「现在」几天就写几天;算不出(不同段、来源没有日期)写当时约了几天后。停自动的不写。 */
+    function threadDue(t) {
+        if (t.due === null || t.due === undefined || t.soonOff) return '';
+        let s;
+        if (t.left === null) s = t.due === 0 ? '当时约在当天' : `当时约了 ${t.due} 天后`;
+        else s = t.left > 0 ? `距约定还有 ${t.left} 天` : t.left === 0 ? '约定就是今天' : `约定已过 ${-t.left} 天`;
+        return `<span class="mn-th-due">· ${s}</span>`;
+    }
     function threadRow(c, t) {
         const fl = threadFloor(c, t);
         const open = ui.thOpen.has(t.id);
         const lastMark = t.marks.length ? Number(t.marks[t.marks.length - 1].at) || 0 : 0; // 最近一次中途提到的楼(记号按楼号排)
         let html = `<div class="mn-th-row" data-thread="${esc(t.id)}">${I.threadStar(t.lit ? 'lit' : '')}
             <div class="mn-th-main"><button class="mn-th-text" data-action="th-toggle" data-id="${esc(t.id)}" aria-expanded="${open}">${esc(t.t)}</button>
-            <span class="mn-th-meta">${kindTag(t.k)}<span>埋于</span>${fl ? atBtn(fl) : '<span>楼层缺失</span>'}${lastMark ? `<span>· 提到</span>${atBtn(lastMark)}` : ''}${t.lit ? '<span>· 下一轮带上原文</span>' : ''}</span>`;
+            <span class="mn-th-meta">${kindTag(t.k)}<span>埋于</span>${fl ? atBtn(fl) : '<span>楼层缺失</span>'}${threadDate(t)}${threadDue(t)}${lastMark ? `<span>· 提到</span>${atBtn(lastMark)}` : ''}${t.lit ? '<span>· 下一轮带上原文</span>' : ''}</span>`;
         if (open) html += threadDetail(c, t);
         if (t.ask) {
             const at = Number(t.ask.at) || 0;
@@ -639,7 +655,10 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         }
         html += '</div>';
         // 有待确认时右边不放点亮按钮(照样稿):先回答「连上 / 还没收」
-        if (!t.ask) html += `<button class="mn-th-light${t.lit ? ' on' : ''}" data-action="th-light" data-id="${esc(t.id)}" aria-pressed="${t.lit}">${I.threadStar(t.lit ? 'sm on' : 'sm')}<span>${t.lit ? '已点亮' : '点亮'}</span></button>`;
+        const light = t.ask ? '' : `<button class="mn-th-light${t.lit ? ' on' : ''}" data-action="th-light" data-id="${esc(t.id)}" aria-pressed="${t.lit}">${I.threadStar(t.lit ? 'sm on' : 'sm')}<span>${t.lit ? '已点亮' : '点亮'}</span></button>`;
+        // 临近的约定:「临近·自动带上」,点了停;停了的(不论临近与否)显示「已停自动」,点了恢复。手动点亮的不显示(点亮已经带上了)
+        const soon = !t.lit && (t.soon || t.soonOff) ? `<button class="mn-th-soon${t.soonOff ? ' off' : ''}" data-action="th-soon" data-id="${esc(t.id)}" aria-pressed="${t.soonOff}">${I.ICON_CLOCK}<span>${t.soonOff ? '已停自动' : '临近·自动带上'}</span></button>` : '';
+        html += light && soon ? `<div class="mn-th-side">${light}${soon}</div>` : light + soon;
         return html + '</div>';
     }
     // 手动撤下、旧版只写了「已了结」的:没有经过可显示
@@ -684,14 +703,14 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             return html + '</section>';
         }
         if (!open.length) return html + `<section class="mn-empty mn-th-empty"><p>${THREAD_EMPTY}</p></section>`;
-        // 排序:有待确认的 > 点亮的 > 其余按最近活动从新到旧(同样活跃的来源靠后的在前)。
+        // 排序:有待确认的 > 点亮的 > 临近且没停的约定 > 其余按最近活动从新到旧(同样活跃的来源靠后的在前)。
         // 久未提起:和注入同一个划分(splitIdleThreads + threadRanked):参与排名的是已折叠的或带原话的、没点亮的线。
         const act = new Map(open.map(t => [t.id, threadActivity(c, t)]));
         const idle = new Set(splitIdleThreads(open.filter(threadRanked), t => act.get(t.id)).idle.filter(t => !t.ask)); // 有待确认的排在最前,不收进这一组
-        const rank = (t) => (t.ask ? 0 : t.lit ? 1 : 2);
+        const rank = (t) => (t.ask ? 0 : t.lit ? 1 : t.soon ? 2 : 3);
         const sorted = byKind(open.map((t, i) => ({ t, i })).sort((a, b) => rank(a.t) - rank(b.t) || act.get(b.t.id) - act.get(a.t.id) || b.i - a.i).map(x => x.t));
         const idleN = sorted.filter(t => idle.has(t)).length;
-        html += `<section class="mn-sec mn-th-list"><p class="mn-hint mn-th-lead">最近有动静的线每一轮都会用一句话提醒模型。点亮的那条,会连同埋下时的原文一起交过去,直到你取消或它收好;最多同时点亮 ${THREAD_LIT_MAX} 条。</p>`;
+        html += `<section class="mn-sec mn-th-list"><p class="mn-hint mn-th-lead">最近有动静的线每一轮都会用一句话提醒模型。点亮的那条,会连同埋下时的原文一起交过去,直到你取消或它收好;最多同时点亮 ${THREAD_LIT_MAX} 条;约定说了日子的,临近时会自动带上。</p>`;
         html += sorted.length ? sorted.filter(t => !idle.has(t)).map(t => threadRow(c, t)).join('') : NO_KIND;
         if (idleN) {
             const o = ui.thIdleOpen;
@@ -1027,6 +1046,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 if (r === 'limit') toast(`最多同时点亮 ${THREAD_LIT_MAX} 条`); else render();
                 return;
             }
+            case 'th-soon': setThreadSoonOff(c, id); render(); return;
             case 'th-confirm': confirmThread(c, id); ui.thOpen.delete(id); render(); return;
             case 'th-deny': denyThread(c, id); render(); return;
             case 'th-close':

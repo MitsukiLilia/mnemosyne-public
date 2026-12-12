@@ -507,6 +507,11 @@
 .mn-th-light { flex: none; min-height: 34px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--accent-strong); font-size: 13px; display: inline-flex; align-items: center; gap: 5px; }
 .mn-th-light.on { background: var(--btn-sm); color: var(--on-btn); border-color: transparent; }
 .mn-th-light.on .mn-th-star path { stroke: var(--on-btn); fill: var(--on-btn); }
+/* 临近的约定:虚线框 + 钟面,和实线框的「点亮」一眼分开;停了的换浅色。和点亮同时出现时上下叠在右边 */
+.mn-th-side { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.mn-th-soon { flex: none; min-height: 34px; padding: 0 9px; border-radius: 10px; border: 1px dashed var(--accent-strong); background: transparent; color: var(--accent-strong); font-size: 12px; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.mn-th-soon svg { width: 15px; height: 15px; flex: none; }
+.mn-th-soon.off { border-color: var(--line-soft); color: var(--text2); }
 /* 展开区:原话和原文摘录左边一道线 */
 .mn-th-detail { display: flex; flex-direction: column; gap: 2px; }
 .mn-th-quote { margin: 5px 0 2px; padding: 4px 0 4px 10px; border-left: 2px solid var(--line); font-size: 13.5px; line-height: 1.7; color: var(--text); overflow-wrap: anywhere; white-space: pre-line; }

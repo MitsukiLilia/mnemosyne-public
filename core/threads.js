@@ -1,4 +1,4 @@
-// 线(约定、伏笔、心愿)的用户操作:点亮、确认「连上」/「还没收」、手动标为已收、恢复。
+// 线(约定、伏笔、心愿)的用户操作:点亮、确认「连上」/「还没收」、手动标为已收、恢复、临近约定的「停自动」。
 // 数据怎么存见 memory.js「线的派生视图」一节;派生视图(openThreads / closedThreads)和注入用的楼号、摘录也从这里转出,面板只认这一个入口。
 // 模型只报「疑似收了」(threadAsk),撤下一律要用户点头:判断错了这条线不会悄悄消失。
 // 每个动作改完数据后照现有做法:scheduleSave → refreshInject → emitChange。
@@ -6,12 +6,12 @@
 import { ensureData, peekData, scheduleSave } from './state.js';
 import { THREAD_KINDS, isThreadKind } from './prompts.js';
 import {
-    DUP_RE, THREAD_LIT_MAX, THREAD_MARKS_MAX, closedThreads, litIds, openThreads, pruneThreadLit, rebuildText,
+    DUP_RE, THREAD_LIT_MAX, THREAD_MARKS_MAX, THREAD_SOON_DAYS, closedThreads, litIds, openThreads, pruneThreadLit, rebuildText, soonOffIds,
 } from './memory.js';
 import { refreshInject, splitIdleThreads, threadActivity, threadExcerpts, threadFloor, threadRanked } from './inject.js';
 import { emitChange } from './bus.js';
 
-export { THREAD_KINDS, isThreadKind, THREAD_LIT_MAX, THREAD_MARKS_MAX, openThreads, closedThreads, litIds, splitIdleThreads, threadRanked, threadActivity, threadExcerpts, threadFloor };
+export { THREAD_KINDS, isThreadKind, THREAD_LIT_MAX, THREAD_MARKS_MAX, THREAD_SOON_DAYS, openThreads, closedThreads, litIds, soonOffIds, splitIdleThreads, threadRanked, threadActivity, threadExcerpts, threadFloor };
 
 /** 手动标为已收时写进结果的文字。 */
 export const MANUAL_CLOSE_RESULT = '手动标为已收';
@@ -44,6 +44,30 @@ export function setThreadLit(ctx, id, on) {
     } else {
         const next = cur.filter(x => x !== id);
         if (next.length) data.threadLit = next; else delete data.threadLit;
+    }
+    commit(ctx, data);
+    return true;
+}
+
+/**
+ * 临近的约定「停自动」/ 恢复(on 不给就切换;on = true 表示停)。存在 data.threadSoonOff,和点亮一样不在 memory 里、撤销折叠不动它。
+ * 停了的约定不自动进注入,行尾也不写天数(日子算错、剧情里改了期时的退路),照普通的线处理。
+ * 返回 true = 成功;false = 这条不是没收的约定。
+ */
+export function setThreadSoonOff(ctx, id, on) {
+    const data = peekData(ctx);
+    if (!data) return false;
+    pruneThreadLit(data); // 已收、已删的先清掉(两份列表同一套清理)
+    const t = findOpen(data, id);
+    const cur = soonOffIds(data);
+    const isOn = cur.includes(id);
+    const want = on === undefined ? !isOn : !!on;
+    if (!t || t.k !== '约定') return false;
+    if (want === isOn) return true;
+    if (want) ensureData(ctx).threadSoonOff = [...cur, id];
+    else {
+        const next = cur.filter(x => x !== id);
+        if (next.length) data.threadSoonOff = next; else delete data.threadSoonOff;
     }
     commit(ctx, data);
     return true;
