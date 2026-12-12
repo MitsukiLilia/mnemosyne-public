@@ -18,11 +18,12 @@ import { cleanMessageText, ensureRegexEngine } from './purify.js';
 import { capsulePrompt } from './prompts.js';
 import {
     factsOf, keysOf, normalizeCalls, normalizeConflicts, normalizeDate, normalizeKeys, normalizeLooks, normalizeNow, normalizePoints, normalizeShifts,
+    applyThreadReports, openThreads, pruneThreadLit, threadLine, verifyQuotes,
 } from './memory.js';
 import { contextBlocks, dropAlertsOf, makeAlerts, pushAlerts } from './facts.js';
 import { extractRound, normalizeSource, sourceOf } from './extract.js';
 import { clueBlock, prescanClues } from './prescan.js';
-import { status, emitChange, setError, setFoldError } from './bus.js';
+import { status, emitChange, pushNotice, setError, setFoldError } from './bus.js';
 import { foldNow, foldWhileNeeded, needsFold, tidyAnchors } from './fold.js';
 import { refreshInject, injectStats } from './inject.js';
 import { hideRange, restoreAll } from './hide.js';
@@ -170,7 +171,8 @@ export function countPending(ctx) {
 
 function speaker(ctx, msg) { return msg.name || (msg.is_user ? ctx.name1 : ctx.name2) || (msg.is_user ? 'User' : 'Char'); }
 
-function buildBatchText(ctx, rounds, excludeTags) {
+/** 每轮各楼的净化正文:[[第 1 轮各楼], ...]。拼批文本和核对原话 q 共用,一批只净化一次。 */
+function roundTexts(ctx, rounds, excludeTags) {
     const chat = ctx.chat;
     const depthOf = new Map();
     const minIdx = rounds[0].fi;
@@ -178,11 +180,13 @@ function buildBatchText(ctx, rounds, excludeTags) {
     for (let i = chat.length - 1; i >= minIdx; i--) {
         if (isStory(ctx, chat[i])) depthOf.set(i, d++);
     }
+    return rounds.map(r => r.idxs.map(i => cleanMessageText(ctx, chat[i], depthOf.get(i) ?? 0, excludeTags)));
+}
+
+function buildBatchText(ctx, rounds, excludeTags, texts = roundTexts(ctx, rounds, excludeTags)) {
+    const chat = ctx.chat;
     return rounds.map((r, k) => {
-        const lines = r.idxs.map(i => {
-            const t = cleanMessageText(ctx, chat[i], depthOf.get(i) ?? 0, excludeTags);
-            return `${speaker(ctx, chat[i])}:${t || '(无正文)'}`;
-        });
+        const lines = r.idxs.map((i, j) => `${speaker(ctx, chat[i])}:${texts[k][j] || '(无正文)'}`);
         return `【第${k + 1}轮】\n${lines.join('\n')}`;
     }).join('\n\n');
 }
@@ -217,9 +221,9 @@ export function normalizeCapsules(parsed, n, maxPoints = 5) {
     return out;
 }
 
-/** 必留点落库:补 id(`${札记id}:${序号}`)和来源楼 at(札记终点)。 */
+/** 必留点落库:补 id(`${札记id}:${序号}`)和来源楼 at(札记终点);物品带来历 d、线带原话 q(有才存)。 */
 function stampPoints(cap, points) {
-    return points.map((p, i) => ({ id: `${cap.id}:${i}`, k: p.k, t: p.t, key: p.key, ...(p.d ? { d: p.d } : {}), at: cap.toId }));
+    return points.map((p, i) => ({ id: `${cap.id}:${i}`, k: p.k, t: p.t, key: p.key, ...(p.d ? { d: p.d } : {}), ...(p.q ? { q: p.q } : {}), at: cap.toId }));
 }
 
 const maxPointsOf = (settings) => Math.max(0, Math.min(10, Math.floor(Number(settings.maxPoints) || 0)));
@@ -324,6 +328,32 @@ async function recordSafely(ctx, rounds, run) {
     return 1;
 }
 
+/**
+ * 记录模型报的线(收 / 提)落库:轮号换成楼号(那一轮的最后一楼),规则和折叠时一样(收 → 待确认,由用户点头;提 → 记号)。
+ * 新出现的「好像收了」弹一条提示,用户不用自己去翻伏笔页。listed = 发请求时给模型看的那份没收的线。
+ */
+function applyRecordThreads(ctx, data, raw, rounds, listed) {
+    const mem = data?.memory;
+    if (!mem || !listed.length || !Array.isArray(raw) || !raw.length) return;
+    const last = rounds[rounds.length - 1];
+    const reports = raw.map((r) => {
+        const n = Number(r?.round);
+        const rd = Number.isInteger(n) && n >= 1 && n <= rounds.length ? rounds[n - 1] : last;
+        return { ...r, at: rd.ti + 1 };
+    });
+    const live = new Map(openThreads(data).map(t => [t.id, t])); // 请求在飞的时候可能已经被用户收掉了
+    const ids = new Set(listed.filter(t => live.has(t.id)).map(t => t.id));
+    const srcOf = (id) => { const t = live.get(id); return t ? resolveCapsule(ctx, t.cap).ti + 1 : 0; };
+    const before = mem.threadAsk || {};
+    const res = applyThreadReports(reports, ids, rounds[0].fi + 1, last.ti + 1, mem, srcOf);
+    mem.threadAsk = res.threadAsk;
+    mem.threadMarks = res.threadMarks;
+    for (const id of ids) {
+        const a = res.threadAsk[id];
+        if (a && before[id]?.at !== a.at) pushNotice(`第 ${a.at} 楼好像收了一条线:「${String(live.get(id).t).slice(0, 30)}」。到「伏笔」页点「连上」或「还没收」`);
+    }
+}
+
 async function recordBatch(ctx, rounds) {
     const settings = getSettings(ctx);
     const meta = ctx.chatMetadata;
@@ -333,15 +363,21 @@ async function recordBatch(ctx, rounds) {
 
     await ensureRegexEngine();
     const tA = performance.now();
-    const batchText = buildBatchText(ctx, rounds, settings.excludeTags);
+    const texts = roundTexts(ctx, rounds, settings.excludeTags);
+    const batchText = buildBatchText(ctx, rounds, settings.excludeTags, texts);
     // 参照材料放在最前面:用户的事实、上一段记录结束时的日期与现场、与这一批有关的已记下的固定信息
-    const user = contextBlocks(ctx, peekData(ctx), batchText, rounds[0].fi) + batchText + clueBlock(batchText);
+    // 没收的线也给记录模型看:这几轮里收了哪条、又提到哪条,当场就能报出来(不必等这则札记被折叠)。还没有长期记忆时不给(状态无处存放)
+    const listed = peekData(ctx)?.memory ? openThreads(peekData(ctx)) : [];
+    const threadBlock = listed.length ? `【没收的线】\n${listed.map(t => `[${t.id}] ${threadLine(t)}`).join('\n')}\n\n` : '';
+    const user = contextBlocks(ctx, peekData(ctx), batchText, rounds[0].fi) + threadBlock + batchText + clueBlock(batchText);
     const tB = performance.now();
     const maxPoints = maxPointsOf(settings);
     const parsed = await generateJson(ctx, capsulePrompt(maxPoints), user, { ...llmOptsFrom(ctx, settings), alias: 'capsule' });
     const tC = performance.now();
     const items = normalizeCapsules(parsed, rounds.length, maxPoints);
     if (!items.length) throw new Error('模型没有返回可用的记录');
+    // 原话 q 只认这条记录覆盖的那几轮里原样出现的(对不上只丢 q)
+    for (const it of items) verifyQuotes(it.points, texts.slice(it.a - 1, it.b).flat());
     const conflicts = normalizeConflicts(parsed?.conflicts, rounds.length);
 
     // 先把所有异步的事做完(token 计数),之后的提交全在同一个 tick 内,保存只会排一次
@@ -384,6 +420,7 @@ async function recordBatch(ctx, rounds) {
         added++;
     });
     pushAlerts(data, makeAlerts(ctx, data, { rounds, items, caps: made, conflicts })); // 不一致提醒与札记同一个 tick 落库
+    applyRecordThreads(ctx, data, parsed?.threads, rounds, listed);
     scheduleSave(ctx);
     refreshInject(ctx);
     emitChange();
@@ -665,9 +702,18 @@ export async function rewriteCapsule(ctx, capId) {
         const rounds = collectRounds(ctx, fi, ti + 1, { ignoreCoverage: true });
         if (!rounds.length) throw new Error('找不到对应的原文');
         await ensureRegexEngine();
-        const batchText = buildBatchText(ctx, rounds, settings.excludeTags);
+        const texts = roundTexts(ctx, rounds, settings.excludeTags);
+        const batchText = buildBatchText(ctx, rounds, settings.excludeTags, texts);
         const maxPoints = maxPointsOf(settings);
         const src = sourceOf(data);
+        // 重写后点的 id(`札记id:序号`)会被新内容复用:挂在旧 id 上的线状态(点亮、待确认、记号)作废
+        const dropThreadState = () => {
+            const pre = `${cap.id}:`;
+            const mem = data.memory;
+            for (const f of ['threadAsk', 'threadNo', 'threadMarks', 'threadEnd']) if (mem?.[f]) for (const id of Object.keys(mem[f])) if (id.startsWith(pre)) delete mem[f][id];
+            if (Array.isArray(data.threadLit)) { data.threadLit = data.threadLit.filter(id => !String(id).startsWith(pre)); if (!data.threadLit.length) delete data.threadLit; }
+            pruneThreadLit(data);
+        };
         if (src.mode === 'extract') { // 提取模式:先试着重新提取,取不到才走模型
             const exs = rounds.map(r => extractRound(ctx, r, src, maxPoints));
             if (exs.every(Boolean)) {
@@ -676,6 +722,7 @@ export async function rewriteCapsule(ctx, capId) {
                 if (!data.capsules.includes(cap)) return { skipped: 'stale' };
                 cap.text = text; cap.title = exs[0].title; cap.tokens = tokens; cap.ts = Date.now();
                 cap.points = stampPoints(cap, normalizePoints(exs.flatMap(e => e.points), maxPoints));
+                dropThreadState();
                 const pk = normalizeKeys(cap.points.flatMap(p => keysOf(p)));
                 if (pk.length) cap.keys = pk; else delete cap.keys;
                 delete cap.shifts; delete cap.now; delete cap.date; delete cap.looks; delete cap.calls; // 提取模式没有这些字段
@@ -697,7 +744,10 @@ export async function rewriteCapsule(ctx, capId) {
         const tokens = await countTokens(ctx, title ? `${title}:${text}` : text);
         if (!data.capsules.includes(cap)) return { skipped: 'stale' };
         cap.text = text; cap.title = title; cap.tokens = tokens; cap.ts = Date.now();
-        cap.points = stampPoints(cap, normalizePoints(items.flatMap(i => i.points), maxPoints));
+        const pts = normalizePoints(items.flatMap(i => i.points), maxPoints);
+        verifyQuotes(pts, texts.flat());
+        cap.points = stampPoints(cap, pts);
+        dropThreadState();
         const shifts = normalizeShifts(items.flatMap(i => i.shifts));
         if (shifts.length) cap.shifts = shifts; else delete cap.shifts;
         const now = items[items.length - 1].now;

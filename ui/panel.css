@@ -96,7 +96,6 @@
 .mn-page-head h2 { margin: 0; display: inline-flex; align-items: center; gap: 10px; font-weight: 500; font-size: clamp(20px, 6.2vw, 26px); letter-spacing: .3em; padding-left: .3em; color: var(--title); white-space: nowrap; max-width: 100%; }
 @media (max-width: 380px) { .mn-page-head h2 { letter-spacing: .18em; padding-left: .18em; gap: 6px; } }
 .mn-page-sub { display: block; margin-top: 2px; font-size: 13px; color: var(--text2); }
-.mn-edit-link { position: absolute; right: -4px; top: -2px; }
 .mn-sec-sub { margin: 0 0 12px; text-align: center; font-size: 13px; color: var(--text2); }
 .mn-mem-meta { margin-top: -4px; }
 .mn-root[data-theme="day"] .mn-page-head h2::before, .mn-root[data-theme="day"] .mn-sec-h h3::before,
@@ -242,11 +241,12 @@
 .mn-link-l .mn-chev svg { width: 16px; height: 16px; }
 .mn-linkbtn { flex: none; border: 0; background: transparent; color: var(--accent-strong); font-size: 13px; padding: 4px 6px; min-height: 32px; text-decoration: underline; text-underline-offset: 3px; display: inline-flex; align-items: center; }
 .mn-linkbtn svg { width: 20px; height: 20px; }
-.mn-edit-link { text-decoration: none; min-width: 40px; min-height: 40px; justify-content: center; }
 
 /* 不会变的事实 */
-.mn-facts { scroll-margin-top: 22px; } /* 钉过来时滚到这一块,标题不被页头的蕾丝边压住 */
-.mn-sec-h .mn-facts-edit { flex: none; margin-right: -6px; }
+.mn-facts { scroll-margin-top: 64px; } /* 钉过来时滚到这一块,标题不被页头的蕾丝边和吸顶的快跳标签压住 */
+/* 每节卡头右边的笔(事实、前情、人物、时间线、未结各一支) */
+.mn-sec-h .mn-sec-pen { flex: none; margin-right: -6px; text-decoration: none; min-width: 40px; min-height: 40px; justify-content: center; }
+.mn-textarea-sec { min-height: 160px; margin-top: 0; }
 .mn-facts .mn-hint { margin: 0 0 8px; }
 .mn-facts-hint { color: var(--accent-strong); }
 .mn-facts .mn-textarea { margin-top: 4px; }
@@ -297,15 +297,27 @@
 .mn-prose.clamp { max-height: calc(1.9em * 6); overflow: hidden; position: relative; }
 .mn-chap + .mn-chap { border-top: 1px dashed var(--line); padding-top: 14px; margin-top: 10px; }
 .mn-chap-no { display: block; margin-bottom: 2px; }
-.mn-person { display: flex; align-items: center; gap: 12px; padding: 8px 0 10px; }
-.mn-person + .mn-person { border-top: 1px dashed var(--line); padding-top: 14px; margin-top: 6px; }
-.mn-person > .mn-pearl { margin: 0 2px 0 4px; }
-.mn-person-name { flex: none; min-width: 2.4em; font-weight: 700; font-size: 20px; line-height: 1.35; color: var(--title); padding: 3px 12px 3px 0; margin-right: 0; }
-.mn-root[data-theme="night"] .mn-person-name { border-right: 1px solid var(--line-soft); padding-right: 14px; min-width: 2.6em; }
-.mn-person-rows { flex: 1; min-width: 0; }
-.mn-person-rows .mn-lead { align-items: flex-start; gap: 6px; font-size: 14.5px; line-height: 1.55; margin-bottom: 2px; }
-.mn-person-rows .mn-lead-label { font-size: 14.5px; font-weight: 500; letter-spacing: .1em; color: var(--accent-strong); }
-.mn-person-rows .mn-lead-val { font-size: 14.5px; }
+/* 人物:上下排,默认一行(名字 + 在场 + 截断的「当前」),点开看全部 */
+.mn-pp { border-bottom: 1px dashed var(--line-soft); }
+.mn-pp-head { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 9px 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; }
+.mn-pp-head > .mn-pearl { margin-top: 9px; }
+.mn-pp-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.mn-pp-name { font-size: 16.5px; font-weight: 700; line-height: 1.4; color: var(--title); overflow-wrap: anywhere; }
+.mn-pp-name .mn-tag { min-width: 0; margin-left: 6px; font-size: 11.5px; font-weight: 400; padding: 0 7px; letter-spacing: .1em; vertical-align: 2px; }
+.mn-pp-now { font-size: 13.5px; line-height: 1.55; color: var(--text2); display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.mn-pp-head .mn-chev { margin-top: 4px; }
+.mn-pp-rows { padding: 0 0 10px 2px; }
+.mn-pp-rows .mn-lead { align-items: flex-start; gap: 6px; font-size: 14.5px; line-height: 1.6; margin-bottom: 3px; }
+.mn-pp-rows .mn-lead-label { font-size: 14.5px; font-weight: 500; letter-spacing: .1em; color: var(--accent-strong); }
+.mn-pp-rows .mn-lead-val { font-size: 14.5px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.mn-pp-idle .mn-tag, .mn-th-idle .mn-tag { min-width: 0; }
+
+/* 长期记忆页顶上的快跳标签:贴在滚动区顶上(top 抵掉 .mn-main 的上内边距,所以日夜两个值) */
+.mn-jump { position: sticky; top: -26px; z-index: 2; display: flex; gap: 6px; margin: 0 -18px 12px; padding: 8px 18px; background: var(--bg); border-bottom: 1px solid var(--line-soft); overflow-x: auto; scrollbar-width: none; }
+.mn-jump::-webkit-scrollbar { display: none; }
+.mn-root[data-theme="night"] .mn-jump { top: -8px; }
+.mn-root[data-theme="day"] .mn-jump { padding-top: 16px; } /* 日间页头下沿有 12px 蕾丝压在滚动区上,吸顶时标签让开它 */
+.mn-jump button { flex: none; min-height: 34px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--chip); color: var(--accent-strong); font-size: 13.5px; letter-spacing: .08em; }
 .mn-lead-fix .mn-dots { flex: 0 0 18px; min-width: 0; align-self: flex-start; margin-top: .85em; }
 .mn-tls { display: flex; flex-direction: column; gap: 4px; }
 .mn-tl { display: flex; align-items: flex-start; gap: 7px; font-size: 14.5px; line-height: 1.6; }
@@ -372,6 +384,9 @@
 .mn-tab-dot { width: 5px; height: 5px; border-radius: 50%; background: transparent; margin-top: 1px; }
 .mn-tab.active { color: var(--accent-strong); }
 .mn-tab.active .mn-tab-dot { background: var(--accent-strong); }
+/* 伏笔页签:有待确认的线 = 大一圈的空心圈(当前页是实心小点,两样都有时是实心大点),不加颜色 */
+.mn-tab.ask .mn-tab-dot { width: 7px; height: 7px; margin-top: 0; border: 1.5px solid var(--accent-strong); }
+.mn-tab.ask.active .mn-tab-dot { background: var(--accent-strong); }
 
 .mn-toast {
     position: absolute; left: 50%; bottom: 84px; transform: translateX(-50%); max-width: 84%;
@@ -417,6 +432,8 @@
 .mn-seg[data-k="timeline"], .mn-seg-item i[data-k="timeline"] { background: var(--s4); }
 .mn-seg[data-k="open"], .mn-seg-item i[data-k="open"] { background: var(--s5); }
 .mn-seg[data-k="anchors"], .mn-seg-item i[data-k="anchors"] { background: var(--s6); }
+/* 伏笔与约定:九个色条色都已用掉,其余变量在夜间都和粉色系撞,改用「空心」:底色 + 主色描边,日夜都分得开 */
+.mn-seg[data-k="threads"], .mn-seg-item i[data-k="threads"] { background: var(--bg); box-shadow: inset 0 0 0 1.5px var(--accent-strong); }
 .mn-seg[data-k="recall"], .mn-seg-item i[data-k="recall"] { background: var(--s8); }
 .mn-seg[data-k="recent"], .mn-seg-item i[data-k="recent"] { background: var(--s7); }
 .mn-root[data-theme="night"] .mn-seg { border-right-color: var(--bg); }
@@ -457,10 +474,70 @@
 .mn-sr-snip { display: block; width: 100%; border: 0; border-radius: 8px; background: var(--chip); color: var(--text); text-align: left; font-family: var(--sans); font-size: 14px; line-height: 1.6; padding: 7px 10px; margin: 4px 0 0; overflow-wrap: anywhere; }
 :where(.mn-root) .mn-sr-snip { font-family: var(--sans); }
 .mn-sr-snip.last { box-shadow: inset 0 0 0 1px var(--line); }
-.mn-sr-snip mark { background: var(--mark); color: var(--mark-text); border-radius: 3px; padding: 0 1px; }
+.mn-sr-snip mark, .mn-th-quote mark { background: var(--mark); color: var(--mark-text); border-radius: 3px; padding: 0 1px; }
 .mn-sr-more { margin-top: 4px; }
 .mn-sr-notes { margin: 18px 0; font-size: 14.5px; color: var(--text); }
 .mn-sr-notes p { margin: 0 0 8px; }
 .mn-sr-note-list { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 6px; font-size: 14px; }
 .mn-sr-note-list .mn-floor { padding: 2px 9px; }
 .mn-sr-note-list > span { color: var(--text2); }
+
+/* ── 伏笔页 ── */
+.mn-th-star { flex: none; width: 18px; height: 18px; display: block; }
+.mn-th-star path { fill: none; stroke: var(--accent-strong); stroke-width: 1.5; stroke-linejoin: round; }
+.mn-th-star.on path { fill: var(--accent-strong); }
+.mn-th-star.lit path { fill: var(--mark); stroke: var(--accent-strong); }
+.mn-th-star.sm { width: 12px; height: 12px; }
+.mn-th-seg { display: flex; gap: 8px; margin: 0 0 12px; }
+.mn-th-seg .mn-btn { flex: 1; min-height: 38px; font-size: 14px; }
+.mn-th-seg .mn-btn.cur { border-color: var(--accent-strong); color: var(--accent-strong); background: var(--card); font-weight: 600; }
+.mn-root[data-theme="night"] .mn-th-seg .mn-btn.cur { background: var(--card-alt); }
+.mn-root[data-theme="night"] .mn-th-seg .mn-btn:not(.cur) { color: var(--text2); border-color: var(--line-soft); }
+.mn-th-lead { margin: 0 0 4px; }
+.mn-th-empty p { text-align: left; font-size: 14px; line-height: 1.7; }
+
+/* 还没收的:一行一条 */
+.mn-th-row { display: flex; align-items: flex-start; gap: 9px; padding: 10px 0; border-bottom: 1px dashed var(--line-soft); }
+.mn-th-row > .mn-th-star { margin-top: 3px; }
+.mn-th-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.mn-th-text { display: block; width: 100%; padding: 0; border: 0; background: transparent; text-align: left; font-size: 15px; line-height: 1.55; color: var(--text); overflow-wrap: anywhere; }
+.mn-th-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--text2); }
+.mn-th-meta .mn-tag, .mn-th-title .mn-tag { min-width: 0; font-size: 11.5px; padding: 0 7px; letter-spacing: .1em; }
+.mn-th-meta .mn-floor { margin: 0; }
+.mn-th-light { flex: none; min-height: 34px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--accent-strong); font-size: 13px; display: inline-flex; align-items: center; gap: 5px; }
+.mn-th-light.on { background: var(--btn-sm); color: var(--on-btn); border-color: transparent; }
+.mn-th-light.on .mn-th-star path { stroke: var(--on-btn); fill: var(--on-btn); }
+/* 展开区:原话和原文摘录左边一道线 */
+.mn-th-detail { display: flex; flex-direction: column; gap: 2px; }
+.mn-th-quote { margin: 5px 0 2px; padding: 4px 0 4px 10px; border-left: 2px solid var(--line); font-size: 13.5px; line-height: 1.7; color: var(--text); overflow-wrap: anywhere; white-space: pre-line; }
+.mn-th-quote small { display: block; font-size: 11.5px; color: var(--text2); white-space: normal; }
+.mn-th-marks { font-size: 13px; line-height: 1.6; color: var(--text2); margin-top: 2px; }
+.mn-th-marks p { margin: 0; overflow-wrap: anywhere; }
+.mn-th-marks .mn-floor { margin-left: 0; }
+.mn-th-links { justify-content: flex-start; gap: 0 16px; flex-wrap: wrap; }
+.mn-th-links .mn-link { padding: 0; min-height: 36px; font-size: 13px; }
+/* 疑似已收:等用户确认 */
+.mn-th-ask { margin-top: 4px; padding: 6px 0 2px 10px; border-left: 2px solid var(--accent-strong); font-size: 13px; line-height: 1.55; color: var(--text); overflow-wrap: anywhere; }
+.mn-th-ask .mn-floor { margin-left: 0; }
+.mn-th-ask .mn-btn-row { margin-top: 6px; }
+
+/* 收好的:「埋 →(提)→ 收」,星与星之间一条竖线 */
+.mn-th-chain { padding: 12px 0; border-bottom: 1px dashed var(--line-soft); }
+.mn-th-title { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 15px; color: var(--title); font-weight: 600; }
+.mn-th-title-t { min-width: 0; overflow-wrap: anywhere; }
+.mn-th-title .mn-tag { font-weight: 400; }
+.mn-th-reopen { margin: -6px -6px -6px auto; font-weight: 400; }
+.mn-th-node { display: flex; align-items: flex-start; gap: 9px; position: relative; padding-bottom: 12px; }
+.mn-th-node:last-child { padding-bottom: 0; }
+.mn-th-node > .mn-th-star { margin-top: 3px; position: relative; z-index: 1; }
+.mn-th-node > .mn-th-star.sm { margin: 6px 3px 0; }
+.mn-th-node:not(:last-child)::before { content: ""; position: absolute; left: 8.5px; top: 22px; bottom: -2px; border-left: 1px solid var(--line); }
+.mn-th-node-main { flex: 1; min-width: 0; font-size: 14px; line-height: 1.6; color: var(--text); overflow-wrap: anywhere; }
+.mn-th-node-main b { font-weight: 500; color: var(--accent-strong); margin-right: 4px; letter-spacing: .1em; }
+.mn-th-node.mid .mn-th-node-main { font-size: 12.5px; color: var(--text2); }
+
+/* 伏笔页的类别筛选:一排小标签,和长期记忆页的快跳标签同一个样子;当前的那个描深色边 */
+.mn-th-kinds { display: flex; gap: 6px; margin: 0 0 10px; overflow-x: auto; scrollbar-width: none; }
+.mn-th-kinds button { flex: none; min-height: 34px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line-soft); background: transparent; color: var(--text2); font-size: 13.5px; letter-spacing: .06em; }
+.mn-th-kinds button.cur { border-color: var(--accent-strong); background: var(--chip); color: var(--accent-strong); font-weight: 600; }
+.mn-th-nokind { margin: 10px 0; }

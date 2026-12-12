@@ -1,4 +1,4 @@
-/* light DOM 部分:魔杖菜单项、悬浮球、跳转时的加载提示、「回到最新」按钮。面板的全部样式在 ui/panel.css(Shadow DOM 内)。 */
+/* light DOM 部分:魔杖菜单项、悬浮球、跳转时的加载提示、「回到最新」按钮、输入框上方「点亮中的线」一栏。面板的全部样式在 ui/panel.css(Shadow DOM 内)。 */
 #mnemosyne-menu-item { display: flex; align-items: center; gap: 8px; }
 #mnemosyne-menu-item svg { width: 16px; height: 16px; flex-shrink: 0; }
 
@@ -41,3 +41,16 @@
 }
 #mnemosyne-latest:active { opacity: 1; }
 #mnemosyne-latest svg { width: 18px; height: 18px; flex-shrink: 0; pointer-events: none; }
+
+/* 点亮中的线:输入框上方一条细栏(普通文档流)。和悬浮球同一套蓝底白字,纯色;一条线一个小块,文字单行截断,右边 × 熄灭。 */
+#mnemosyne-lit { display: flex; flex-direction: column; gap: 4px; padding: 4px 6px; box-sizing: border-box; width: 100%; }
+#mnemosyne-lit .mn-lit-chip { display: flex; align-items: center; min-width: 0; border-radius: 999px; background: #4F76AD; color: #FFFFFF; }
+#mnemosyne-lit .mn-lit-text {
+    flex: 1; min-width: 0; margin: 0; padding: 0 4px 0 12px; height: 30px; border: 0; background: transparent; color: inherit;
+    font-size: 13px; line-height: 30px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; text-shadow: none;
+}
+#mnemosyne-lit .mn-lit-off {
+    flex: none; width: 36px; height: 30px; margin: 0; padding: 0; border: 0; background: transparent; color: inherit;
+    display: flex; align-items: center; justify-content: center; cursor: pointer; opacity: .9;
+}
+#mnemosyne-lit .mn-lit-off svg { width: 14px; height: 14px; pointer-events: none; }

@@ -1,17 +1,21 @@
-// 面板:Shadow DOM 隔离,手机优先(宽 ≤ 480 全屏,桌面居中浮窗)。四页:首页 / 札记 / 长期记忆 / 设置。
+// 面板:Shadow DOM 隔离,手机优先(宽 ≤ 480 全屏,桌面居中浮窗)。五页:首页 / 札记 / 伏笔 / 长期记忆 / 设置。
 // 面板关着时不渲染、不订阅 DOM、不跑任何更新;状态变化通过 bus 订阅,开着才重绘(rAF 合并)。
 
 import { beginEvent, peekData, resolveCapsule, scheduleSave, summary } from '../core/state.js';
-import { activeAnchors, alertsOf, estimateTokens, factsOf, normalizeDate, pruneAlerts, retiredAnchors, sectionsFromText } from '../core/memory.js';
+import { DUP_RE, activeAnchors, alertsOf, asText, composeMemory, estimateTokens, factsOf, normalizeDate, pruneAlerts, retiredAnchors, sectionsFromText } from '../core/memory.js';
 import { adoptAlertDate, alertFloorNo, dismissAlert, setFacts } from '../core/facts.js';
 import { getSettings, saveSettings, currentPresetName, effectiveRecordLang, DEFAULT_SETTINGS } from '../core/settings.js';
 import { pushNotice, status, subscribe } from '../core/bus.js';
 import { clearChatData, clearSkipped, countPending, foldNowExclusive, kick, rewriteCapsule, setSource, skippedList, startBackfill, stopBackfill, tidyAnchorsExclusive } from '../core/recorder.js';
 import { editableMemoryText, restoreAnchor, retireAnchor, saveMemoryText, undoFold, undoableCount, unfoldedTokens } from '../core/fold.js';
 import { reconcile, restoreAll } from '../core/hide.js';
-import { PART_KEYS, factsBlockText, injectStats, refreshInject } from '../core/inject.js';
+import { PART_KEYS, factsBlockText, injectStats, latestCapNow, refreshInject } from '../core/inject.js';
+import {
+    closeThread, closedThreads, confirmThread, denyThread, dropThread, isSetAside, isThreadKind, threadRanked, openThreads, pendingAskCount, reopenThread, setThreadLit,
+    splitIdleThreads, THREAD_KINDS, THREAD_LIT_MAX, threadActivity, threadExcerpts, threadFloor,
+} from '../core/threads.js';
 import { detectCandidates, isNameOk, sourceLabel, sourceOf } from '../core/extract.js';
-import { parsePeople } from '../core/people.js';
+import { parsePeople, presentLine } from '../core/people.js';
 import { chapterViews } from '../core/chapters.js';
 import { fetchCustomApiModels } from '../core/llm.js';
 import { parseExcludeTags, textPurificationDegraded } from '../core/purify.js';
@@ -71,6 +75,7 @@ const newSearch = () => ({ open: false, q: '', results: null, total: 0, noteHits
 const TABS = [
     { id: 'home', label: '首页', icon: I.ICON_HOME },
     { id: 'capsules', label: '札记', icon: I.ICON_NOTE },
+    { id: 'threads', label: '伏笔', icon: I.ICON_THREAD },
     { id: 'memory', label: '长期记忆', icon: I.ICON_BOOK },
     { id: 'settings', label: '设置', icon: I.ICON_GEAR },
 ];
@@ -82,7 +87,11 @@ export function createPanel({ getCtx, onSettingsChanged }) {
     let pendingTop = null; // 下一次重绘后主区域要滚到的位置(进出搜索视图、重新打开面板时用)
     let closedTop = null;  // 面板收起时主区域的滚动位置
     const ui = {
-        expanded: new Set(), editingCap: null, editingMem: false, confirmDel: null, confirmRestore: false, confirmClear: false,
+        expanded: new Set(), editingCap: null, confirmDel: null, confirmRestore: false, confirmClear: false,
+        // 长期记忆页:同一时间只编辑一节(editingSec = 节的键),和「不会变的事实」的编辑互斥;secDraft 保住重绘时正在改的文字
+        editingSec: null, secDraft: '', secFocus: false, peopleOpen: new Set(), peopleIdleOpen: false,
+        // 伏笔页:看的是哪一组、展开了哪几条、久未提起的组开没开、收好的显示到第几条(都只在内存里,不进聊天数据)
+        thView: 'open', thOpen: new Set(), thKind: '', thIdleOpen: false, thAsideOpen: false, thLimit: 20,
         editingFacts: false, factsDraft: '', factsHint: '', factsFocus: false, alertsOpen: false,
         search: newSearch(), // 聊天搜索:全在内存里,面板收起再打开原样还在,切换聊天时清空
         capLimit: 30, memOpen: new Set(), anchorOpen: new Set(), anchorLimits: {}, retiredOpen: false, srcOpen: false, injOpen: false, scan: null, tagScan: null, models: { loading: false, list: [], error: '' }, toast: '',
@@ -171,7 +180,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
     }
 
     // ── 注入透明:上次注入多少 token、各部分占比、明细 ──
-    const PART_LABEL = { facts: '事实', prelude: '前情', people: '人物', now: '现状', timeline: '时间线', open: '未结', anchors: '锚点', recall: '旧记录', recent: '近期记录' };
+    const PART_LABEL = { facts: '事实', prelude: '前情', people: '人物', now: '现状', timeline: '时间线', open: '未结', threads: '伏笔', anchors: '锚点', recall: '旧记录', recent: '近期记录' };
     const WHY_LABEL = { recent: '最近没提到', budget: '预算裁剪', keyless: '没有关键词' };
     function injectCard(c, s) {
         const st = injectStats.last;
@@ -369,12 +378,13 @@ export function createPanel({ getCtx, onSettingsChanged }) {
     }
 
     const ANCHOR_STEP = 30;
+    // 锚点块不含线(约定、伏笔、心愿):它们在伏笔页里看、点亮、收。判断用核心的 isThreadKind,别在这里另列一份类别名。
     function anchorsBlock(c, data) {
-        const list = activeAnchors(data);
-        const gone = retiredAnchors(data);
+        const list = activeAnchors(data).filter(a => !isThreadKind(a.k));
+        const gone = retiredAnchors(data).filter(a => !isThreadKind(a.k));
         if (!list.length && !gone.length) return '';
-        let html = `<section class="mn-sec mn-anchors">${secHead('锚点')}<p class="mn-sec-sub">${list.length} 条生效</p>
-            <p class="mn-hint">折叠时由札记的必留点汇成,润色改不动它们。伏笔、约定、推测始终注入(推测会标「未证实」),其余类别在相关词出现于最近几层时才注入。物品会带上来历和现状,同一件东西会被合并成一条。</p>
+        let html = `<section class="mn-sec mn-anchors" data-block="anchors">${secHead('锚点')}<p class="mn-sec-sub">${list.length} 条生效 · 伏笔、约定、心愿在「伏笔」页</p>
+            <p class="mn-hint">折叠时由札记的必留点汇成,润色改不动它们。推测始终注入(会标「未证实」),其余类别在相关词出现于最近几层时才注入。物品会带上来历和现状,同一件东西会被合并成一条。</p>
             <div class="mn-btn-row"><button class="mn-btn" data-action="tidy-anchors" ${status.busy || !list.length ? 'disabled' : ''}>${I.ICON_RETIRE}<span>${status.busy === 'tidy' ? '整理中……' : '整理锚点'}</span></button></div>
             <p class="mn-hint">点「整理锚点」可以让模型把已经了结的条目撤下,撤错了可以恢复,也可以用「撤销上一次折叠」整体撤回。</p>`;
         if (!list.length) html += '<p class="mn-dim">(暂无生效的锚点)</p>';
@@ -443,28 +453,68 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         return `<div class="mn-tls">${bulletLines(text).map(l => `<div class="mn-tl mn-tl-raw">${pearl}<span class="mn-tl-t">${linkFloors(l)}</span></div>`).join('')}</div>`;
     }
 
-    function peopleHtml(text) {
+    // ── 人物与关系:上下排,每人默认一行(名字 + 在场 + 截断的「当前」),点开看全部;可以同时展开多个 ──
+    /** 离最后一楼超过这么多楼没出现在「来由」里、又不在场的人,收进底部「久未出场」。 */
+    const PEOPLE_IDLE_FLOORS = 100;
+    /** 来由行里最新的楼号(范围取终点);一个楼号都没有返回 null(这种人留在上面)。 */
+    function latestOriginFloor(rows) {
+        let n = null;
+        for (const r of rows) {
+            if (r[1] !== '来由') continue;
+            for (const m of r[2].matchAll(FLOOR_REF_RE)) {
+                for (const x of [m[1], m[2]]) if (x !== undefined && (n === null || Number(x) > n)) n = Number(x);
+            }
+        }
+        return n;
+    }
+    /** 「原文名/别名」两半写法相同时只显示一个(记录语言和输入语言写出来一样的名字)。只改显示,存的名字不动。 */
+    const shownName = (name) => { const parts = String(name).split('/').map(x => x.trim()).filter(Boolean); return parts.length === 2 && parts[0] === parts[1] ? parts[0] : name; };
+    function personHtml(p) {
+        const open = ui.peopleOpen.has(p.name);
+        const now = p.rows.find(r => r[1] === '当前');
+        return `<div class="mn-pp${open ? ' open' : ''}"><button class="mn-pp-head" data-action="toggle-person" data-key="${esc(p.name)}" aria-expanded="${open}">${pearl}<span class="mn-pp-main"><span class="mn-pp-name">${esc(shownName(p.name))}${p.here ? '<span class="mn-tag">在场</span>' : ''}</span>${!open && now ? `<span class="mn-pp-now">当前:${esc(now[2])}</span>` : ''}</span><span class="mn-chev${open ? ' down' : ''}">${I.ICON_CHEVRON}</span></button>
+            ${open ? `<div class="mn-pp-rows">${p.rows.map(r => `<div class="mn-lead"><span class="mn-lead-label">${r[1]}</span><span class="mn-lead-val">${linkFloors(r[2])}</span></div>`).join('')}</div>` : ''}</div>`;
+    }
+    /** 返回 { sub, body };解析不出人物块时 sub 为空、body 整段原样。nowText = 判断在场用的现场快照(和注入同一个来源)。 */
+    function peopleHtml(c, text, nowText) {
         const blocks = parsePeople(text);
         const parsed = blocks.map(b => {
             const lines = b.raw.split('\n');
             if (!/^###\s+/.test(lines[0])) return null;
             const rows = lines.slice(1).map(l => l.match(/^(倾向|当前|来由|特征|称呼)\s*[:：]\s*(.*)$/)).filter(Boolean);
             if (!rows.length) return null;
-            return { name: lines[0].replace(/^###\s+/, ''), rows };
+            return { name: lines[0].replace(/^###\s+/, ''), names: b.names, rows };
         });
-        if (!blocks.length || parsed.some(x => !x)) return `<p class="mn-raw">${linkFloors(text, true)}</p>`;
-        return parsed.map(p => `<div class="mn-person">${pearl}<div class="mn-person-name">${esc(p.name)}</div><div class="mn-person-rows">${p.rows.map(r => `<div class="mn-lead mn-lead-fix"><span class="mn-lead-label">${r[1]}</span>${dots}<span class="mn-lead-val mn-lead-val-l">${linkFloors(r[2])}</span></div>`).join('')}</div></div>`).join('');
+        if (!blocks.length || parsed.some(x => !x)) return { sub: '', body: `<p class="mn-raw">${linkFloors(text, true)}</p>` };
+        const present = presentLine(nowText); // 和注入的人物筛选同一个判断:任一别名出现在「在场」那一行里
+        const last = c.chat?.length || 0;
+        for (const p of parsed) {
+            p.here = !!present && p.names.some(n => present.includes(n));
+            const at = latestOriginFloor(p.rows);
+            p.idle = !p.here && at !== null && last - at > PEOPLE_IDLE_FLOORS;
+        }
+        const top = [...parsed.filter(p => p.here), ...parsed.filter(p => !p.here && !p.idle)];
+        const idle = parsed.filter(p => p.idle);
+        let body = top.map(personHtml).join('');
+        if (idle.length) {
+            const open = ui.peopleIdleOpen;
+            body += `<button class="mn-agroup mn-pp-idle" data-action="toggle-idle-people" aria-expanded="${open}"><span class="mn-tag">久未出场</span>${dots}<span class="mn-agroup-n">${idle.length} 人</span><span class="mn-chev${open ? ' down' : ''}">${I.ICON_CHEVRON}</span></button>`;
+            if (open) body += `<div class="mn-pp-idle-list">${idle.map(personHtml).join('')}</div>`;
+        }
+        return { sub: `${parsed.length} 人 · 在场 ${parsed.filter(p => p.here).length} 人`, body };
     }
 
     // ── 不会变的事实:长期记忆页最上面,没有长期记忆时也显示 ──
     const FACTS_EMPTY = '写在这里的内容每次都会交给模型,并且优先于记忆里的说法。适合放不会随剧情改变的东西:外貌特征、物品的样子、只有某人能用的称呼、故事开始前的年份。';
     const FACTS_PLACEHOLDER = '一行一条,例如:\n老陈左眼失明\n那只玩偶的眼睛是绣上去的,不是扣子\n故事开始时是星历 300 年,主角 18 岁\n星历 287 年(主角 5 岁)老宅失火';
     const FACTS_PIN_HINT = '已把这条带过来。只留不会变的部分,删掉「现在在哪、谁拿着」这类会变的内容,再保存。';
+    /** 节卡头右边的笔:有任何一处在编辑(某一节或事实)时都不显示,同一时间只编辑一处,也免得误点丢了正在改的字。 */
+    const secPen = (action, key, label) => (ui.editingSec || ui.editingFacts ? ''
+        : `<button class="mn-linkbtn mn-sec-pen" data-action="${action}"${key ? ` data-key="${key}"` : ''} aria-label="编辑${esc(label)}" title="编辑">${I.ICON_PEN}</button>`);
     function factsBlock(c, data) {
         const list = factsOf(data);
         const tok = list.length ? estimateTokens(factsBlockText(list)) : 0;
-        const edit = ui.editingFacts ? '' : `<button class="mn-linkbtn mn-facts-edit" data-action="edit-facts" aria-label="编辑" title="编辑">${I.ICON_PEN}</button>`;
-        let html = `<section class="mn-sec mn-facts" data-block="facts">${secHead('不会变的事实', edit)}<p class="mn-sec-sub">${list.length} 条 · 约 ${tok} token</p>`;
+        let html = `<section class="mn-sec mn-facts" data-block="facts">${secHead('不会变的事实', secPen('edit-facts', '', '不会变的事实'))}<p class="mn-sec-sub">${list.length} 条 · 约 ${tok} token</p>`;
         if (ui.editingFacts) {
             html += `${ui.factsHint ? `<p class="mn-hint mn-facts-hint">${esc(ui.factsHint)}</p>` : ''}
                 <textarea class="mn-textarea" data-edit="facts" rows="8" placeholder="${esc(FACTS_PLACEHOLDER).replace(/\n/g, '&#10;')}" spellcheck="false">${esc(ui.factsDraft)}</textarea>
@@ -481,9 +531,27 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         const cur = ui.editingFacts ? ui.factsDraft : factsOf(peekData(c)).join('\n');
         const base = cur.replace(/\s+$/, '');
         ui.factsDraft = base ? `${base}\n${line}` : line;
-        ui.editingFacts = true; ui.factsHint = hint; ui.factsFocus = true; ui.editingMem = false; ui.editingCap = null;
+        ui.editingFacts = true; ui.factsHint = hint; ui.factsFocus = true; ui.editingSec = null; ui.editingCap = null;
         page = 'memory';
         render();
+    }
+
+    // ── 长期记忆页:每节各自一支笔,只编辑这一节;保存时把其余各节的原文拼回去,走原有的整份解析(saveMemoryText) ──
+    const MEM_SHOWN = SECTION_KEYS;
+    const SEC_EDIT_HINT = {
+        prelude: '前情按篇章分开,每篇以 ### #楼号 开头,请保留这一行。',
+        people: '每人一块:先写一行「### 名字」,下面三行「倾向:……」「当前:……」「来由:#楼层 ……」。',
+    };
+    const MEM_JUMPS = [['facts', '事实'], ['prelude', '前情'], ['people', '人物'], ['now', '现状'], ['timeline', '时间线'], ['open', '未结'], ['anchors', '锚点']];
+    /** 编辑框里这一节的原文(和整份编辑框同一份来源:前情带「### #楼号」行)。 */
+    const sectionEditText = (c, mem, key) => sectionsFromText(editableMemoryText(mem, c))[key] || '';
+    /** 这一节换成 text,其余各节照原文,拼成整份交给 saveMemoryText(同一套解析与校验)。 */
+    async function saveSection(c, key, text) {
+        const mem = peekData(c)?.memory;
+        if (!mem) return;
+        const secs = sectionsFromText(editableMemoryText(mem, c));
+        secs[key] = String(text || '').trim();
+        await saveMemoryText(c, composeMemory(secs, ''));
     }
 
     function memoryPage(c, s) {
@@ -492,40 +560,146 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         const un = data ? unfoldedTokens(data) : 0;
         const busy = !!status.busy;
         const nv = undoableCount(data);
-        const editLink = ui.editingMem ? '' : `<button class="mn-linkbtn mn-edit-link" data-action="edit-mem" aria-label="编辑" title="编辑">${I.ICON_PEN}</button>`;
-        let html = pageHead('长期记忆', `${mem ? `${mem.text.length} 字 · ${fmtTime(mem.ts)}` : '尚未生成'}`, editLink);
+        let html = pageHead('长期记忆', `${mem ? `${mem.text.length} 字 · ${fmtTime(mem.ts)}` : '尚未生成'}`);
         html += `<p class="mn-sec-sub mn-mem-meta">未折叠的札记 ${un} / ${s.foldThreshold} tokens,超过后会自动折叠最早的一半 · 可撤销 ${nv} 次</p>`;
+        const anchors = mem ? anchorsBlock(c, data) : '';
+        if (mem) { // 快跳标签:只列页面上真有的块
+            const has = new Set(['facts', ...MEM_SHOWN, ...(anchors ? ['anchors'] : [])]);
+            html += `<nav class="mn-jump" aria-label="跳到">${MEM_JUMPS.filter(([k]) => has.has(k)).map(([k, l]) => `<button data-action="mem-jump" data-key="${k}">${l}</button>`).join('')}</nav>`;
+        }
         html += factsBlock(c, data); // 页头和说明之后的第一块
         if (status.lastFold && !status.lastFold.polished && mem) {
             html += `<div class="mn-notes"><div class="mn-note"><span class="mn-note-ico">${I.ICON_WARN}</span><div class="mn-note-body"><p>本次用了草稿${status.lastFold.reason ? `:${esc(status.lastFold.reason)}` : ''}</p><small>${fmtTime(status.lastFold.ts)} · 前情没有经过润色,事实和锚点完整</small></div></div></div>`;
         }
-        if (ui.editingMem) {
-            html += `<section class="mn-sec"><textarea class="mn-textarea mn-textarea-tall" data-edit="mem" rows="16">${esc(mem ? editableMemoryText(mem, c) : SECTION_TITLES.map(t => `## ${t}\n`).join('\n'))}</textarea>
-                <p class="mn-hint">保持五个「## 标题」不变,分节显示才会正常。前情按篇章分开,每篇以 ### #楼号 开头,请保留这一行。「人物与关系」每人一块:先写一行「### 名字」,下面三行「倾向:……」「当前:……」「来由:#楼层 ……」。锚点不在这里改,请在保存后用下方列表撤下或恢复。</p>
-                <div class="mn-btn-row"><button class="mn-btn mn-btn-primary" data-action="save-mem">保存</button><button class="mn-btn" data-action="cancel-edit">取消</button></div></section>`;
-        } else if (mem) {
+        if (mem) {
             const sec = mem.sections || sectionsFromText(mem.text);
-            SECTION_KEYS.forEach((k, i) => {
+            for (const k of MEM_SHOWN) {
+                const title = SECTION_TITLES[SECTION_KEYS.indexOf(k)];
                 const t = sec[k] || '';
-                let body;
-                if (!t) body = '<p class="mn-dim">(暂无)</p>';
+                let sub = '', body;
+                if (ui.editingSec === k) {
+                    body = `<textarea class="mn-textarea mn-textarea-sec" data-edit="sec" data-key="${k}" rows="${k === 'prelude' || k === 'people' ? 14 : 8}" spellcheck="false">${esc(ui.secDraft)}</textarea>
+                        ${SEC_EDIT_HINT[k] ? `<p class="mn-hint">${SEC_EDIT_HINT[k]}</p>` : ''}
+                        <div class="mn-btn-row"><button class="mn-btn mn-btn-primary" data-action="save-sec" data-key="${k}">保存</button><button class="mn-btn" data-action="cancel-edit">取消</button></div>`;
+                } else if (!t) body = '<p class="mn-dim">(暂无)</p>';
                 else if (k === 'prelude') body = preludeHtml(t, chapterViews(c, mem, data.capsules));
-                else if (k === 'people') body = peopleHtml(t);
+                else if (k === 'people') ({ sub, body } = peopleHtml(c, t, latestCapNow(data) || asText(sec.now)));
                 else if (k === 'timeline') body = timelineHtml(t);
                 else body = linesHtml(t);
-                html += `<section class="mn-sec mn-mem-sec" data-sec="${k}">${secHead(SECTION_TITLES[i])}${body}</section>`;
-            });
-            html += anchorsBlock(c, data);
+                html += `<section class="mn-sec mn-mem-sec" data-sec="${k}" data-block="${k}">${secHead(title, secPen('edit-sec', k, title))}${sub ? `<p class="mn-sec-sub">${sub}</p>` : ''}${body}</section>`;
+            }
+            html += anchors;
         } else {
             html += `<section class="mn-empty"><p>长期记忆还是空的。未折叠的札记超过阈值后会自动生成,也可以点下面的「立即折叠」。</p></section>`;
         }
-        if (!ui.editingMem) {
-            html += `<div class="mn-btn-row mn-btn-row-wrap">
-                <button class="mn-btn" data-action="undo-fold" ${nv ? '' : 'disabled'}>${I.ICON_UNDO}<span>撤销上一次折叠${nv ? `(${nv})` : ''}</span></button>
-                <button class="mn-btn mn-btn-primary" data-action="fold-now" ${busy || !(data && data.capsules.some(x => !x.folded)) ? 'disabled' : ''}>${I.ICON_FOLD}<span>立即折叠</span></button></div>
-            <div class="mn-foot-orn" aria-hidden="true"><i class="mn-shoe l"></i><span class="mn-foot-mid"><i></i>${I.DECO_BOW}<i></i></span><i class="mn-shoe r"></i></div>`;
-        }
+        html += `<div class="mn-btn-row mn-btn-row-wrap">
+            <button class="mn-btn" data-action="undo-fold" ${nv ? '' : 'disabled'}>${I.ICON_UNDO}<span>撤销上一次折叠${nv ? `(${nv})` : ''}</span></button>
+            <button class="mn-btn mn-btn-primary" data-action="fold-now" ${busy || !(data && data.capsules.some(x => !x.folded)) ? 'disabled' : ''}>${I.ICON_FOLD}<span>立即折叠</span></button></div>
+        <div class="mn-foot-orn" aria-hidden="true"><i class="mn-shoe l"></i><span class="mn-foot-mid"><i></i>${I.DECO_BOW}<i></i></span><i class="mn-shoe r"></i></div>`;
         return html;
+    }
+
+    // ── 伏笔页:约定、伏笔、心愿这三类「线」。数据和动作全走 core/threads.js,这里只画 ──
+    const THREAD_EMPTY = '这一页放故事里埋下、还没交代的线:伏笔、约定,还有角色自己许下的心愿。它们来自每则札记的必留点,聊下去会随札记自动记下,长聊天可以在首页点「补建历史」。模型觉得哪一条已经收了,会在这里问你一句,你点「连上」才算收好。';
+    const THREAD_DONE_EMPTY = '还没有收好的线。模型问「好像收了」时点「连上」,或者在还没收的线里点开一条、点「标为已收」,它就会到这里。';
+    const kindTag = (k) => `<span class="mn-tag" data-kind="${esc(k)}">${esc(k)}</span>`;
+    const atBtn = (n) => (n >= 1 ? floorBtn(n - 1, `#${n}`) : '');
+
+    /** 展开区:原话、从来源楼层现摘的原文、中途提到的记号,以及「钉到事实」「标为已收」。摘录有缓存,只在展开时取。 */
+    function threadDetail(c, t) {
+        let html = '<div class="mn-th-detail">';
+        const ex = threadExcerpts(c, t, 'src');
+        // 原文摘录里本来就含原话时不再单列一块(手机上一展开就占满一屏),把那一句标亮;摘不到原文或摘录里没有它时才单列
+        const qe = t.q ? esc(t.q) : '';
+        const inEx = !!qe && ex.some(x => esc(x).includes(qe));
+        if (t.q && !inEx) html += `<div class="mn-th-quote">${qe}<small>原话</small></div>`;
+        if (ex.length) {
+            const { fi, ti } = resolveCapsule(c, t.cap);
+            const src = fi >= 0 ? rangeLabel(fi, ti) : '';
+            html += ex.map(x => `<div class="mn-th-quote">${inEx ? esc(x).split(qe).join(`<mark>${qe}</mark>`) : esc(x)}<small>${src}原文</small></div>`).join('');
+        } else if (!t.q) html += '<p class="mn-hint">来源楼层里摘不到原文。</p>';
+        if (t.marks.length) {
+            html += `<div class="mn-th-marks"><span class="mn-hint">中途提到:</span>${t.marks.map(m => `<p>${atBtn(Number(m.at))} ${esc(m.t)}</p>`).join('')}</div>`;
+        }
+        html += `<div class="mn-links mn-th-links"><button class="mn-link" data-action="th-pin" data-id="${esc(t.id)}">${I.ICON_PIN}<span>钉到事实</span></button><button class="mn-link" data-action="th-close" data-id="${esc(t.id)}">${I.ICON_CHECK}<span>标为已收</span></button><button class="mn-link" data-action="th-drop" data-id="${esc(t.id)}">${I.ICON_RETIRE}<span>不是伏笔</span></button></div>`;
+        return html + '</div>';
+    }
+    function threadRow(c, t) {
+        const fl = threadFloor(c, t);
+        const open = ui.thOpen.has(t.id);
+        const lastMark = t.marks.length ? Number(t.marks[t.marks.length - 1].at) || 0 : 0; // 最近一次中途提到的楼(记号按楼号排)
+        let html = `<div class="mn-th-row" data-thread="${esc(t.id)}">${I.threadStar(t.lit ? 'lit' : '')}
+            <div class="mn-th-main"><button class="mn-th-text" data-action="th-toggle" data-id="${esc(t.id)}" aria-expanded="${open}">${esc(t.t)}</button>
+            <span class="mn-th-meta">${kindTag(t.k)}<span>埋于</span>${fl ? atBtn(fl) : '<span>楼层缺失</span>'}${lastMark ? `<span>· 提到</span>${atBtn(lastMark)}` : ''}${t.lit ? '<span>· 下一轮带上原文</span>' : ''}</span>`;
+        if (open) html += threadDetail(c, t);
+        if (t.ask) {
+            const at = Number(t.ask.at) || 0;
+            const note = String(t.ask.t || '').trim();
+            html += `<div class="mn-th-ask">${at ? floorBtn(at - 1, `第 ${at} 楼`) : '最近'}好像收了这一条${note ? `:${esc(note)}` : '。'}<div class="mn-btn-row"><button class="mn-btn mn-btn-sm mn-btn-primary" data-action="th-confirm" data-id="${esc(t.id)}">连上</button><button class="mn-btn mn-btn-sm" data-action="th-deny" data-id="${esc(t.id)}">还没收</button></div></div>`;
+        }
+        html += '</div>';
+        // 有待确认时右边不放点亮按钮(照样稿):先回答「连上 / 还没收」
+        if (!t.ask) html += `<button class="mn-th-light${t.lit ? ' on' : ''}" data-action="th-light" data-id="${esc(t.id)}" aria-pressed="${t.lit}">${I.threadStar(t.lit ? 'sm on' : 'sm')}<span>${t.lit ? '已点亮' : '点亮'}</span></button>`;
+        return html + '</div>';
+    }
+    // 手动撤下、旧版只写了「已了结」的:没有经过可显示
+    const BARE_CLOSE_RE = /^(手动撤下|手动标为已收|已了结|已收)$/;
+    function threadChain(c, t) {
+        const node = (label, at, text, mid = false) => `<div class="mn-th-node${mid ? ' mid' : ''}">${I.threadStar(mid ? 'sm' : 'on')}<div class="mn-th-node-main"><b>${label}</b>${at >= 1 ? atBtn(at) + ' ' : ''}${esc(text)}</div></div>`;
+        let html = `<div class="mn-th-chain" data-thread="${esc(t.id)}"><div class="mn-th-title"><span class="mn-th-title-t">${esc(t.t)}</span>${kindTag(t.k)}<button class="mn-linkbtn mn-th-reopen" data-action="th-reopen" data-id="${esc(t.id)}">恢复</button></div>`;
+        html += node('埋', threadFloor(c, t), t.q || ''); // 没有原话时标题就是那一句,不再重复一遍
+        for (const m of t.marks) html += node('提', Number(m.at), m.t, true);
+        const how = t.result || t.end?.t || '';
+        html += node('收', Number(t.end?.at) || 0, BARE_CLOSE_RE.test(how.trim()) ? '(没有记下经过)' : how);
+        return html + '</div>';
+    }
+    function threadsPage(c) {
+        const data = peekData(c);
+        // 因「重复」并掉的、用户点了「不是伏笔」的线不是收好的剧情:不计数、注入不写,收在页底一组里(可恢复)
+        const open = openThreads(data), allDone = closedThreads(data);
+        const done = allDone.filter(t => !isSetAside(t.result)), aside = allDone.filter(t => isSetAside(t.result));
+        const view = ui.thView;
+        let html = pageHead('伏笔', `还没收的 ${open.length} 条 · 收好的 ${done.length} 条`);
+        html += `<div class="mn-th-seg"><button class="mn-btn${view === 'open' ? ' cur' : ''}" data-action="th-view" data-view="open" aria-pressed="${view === 'open'}">还没收的 · ${open.length}</button><button class="mn-btn${view === 'done' ? ' cur' : ''}" data-action="th-view" data-view="done" aria-pressed="${view === 'done'}">收好的 · ${done.length}</button></div>`;
+        // 类别筛选:全部 / 约定 / 伏笔 / 心愿,数字是当前这一组(还没收的 / 收好的)里各类的条数;只影响列表显示,久未提起的划分仍按全部的线算
+        const kind = THREAD_KINDS.includes(ui.thKind) ? ui.thKind : '';
+        const base = view === 'done' ? done : open;
+        if (base.length) {
+            const chip = (k, label, n) => `<button class="${kind === k ? 'cur' : ''}" data-action="th-kind" data-kind="${esc(k)}" aria-pressed="${kind === k}">${label} ${n}</button>`;
+            html += `<div class="mn-th-kinds">${chip('', '全部', base.length)}${THREAD_KINDS.map(k => chip(k, k, base.filter(t => t.k === k).length)).join('')}</div>`;
+        }
+        const byKind = (list) => (kind ? list.filter(t => t.k === kind) : list);
+        const NO_KIND = `<p class="mn-hint mn-th-nokind">这一类现在没有。</p>`;
+        if (view === 'done') {
+            const doneV = byKind(done), asideV = byKind(aside);
+            if (!done.length) return html + `<section class="mn-empty mn-th-empty"><p>${THREAD_DONE_EMPTY}</p></section>`;
+            html += '<section class="mn-sec mn-th-list"><p class="mn-hint mn-th-lead">平时不再交给模型。正文里再提到时带一句经过,你自己点名时才附上两头的原文。</p>';
+            html += doneV.length ? doneV.slice(0, ui.thLimit).map(t => threadChain(c, t)).join('') : NO_KIND;
+            if (doneV.length > ui.thLimit) html += `<button class="mn-btn mn-btn-wide" data-action="th-more">再显示 ${Math.min(20, doneV.length - ui.thLimit)} 条(还剩 ${doneV.length - ui.thLimit})</button>`;
+            if (asideV.length) {
+                const o = ui.thAsideOpen;
+                html += `<button class="mn-agroup mn-th-aside" data-action="th-aside" aria-expanded="${o}"><span class="mn-tag">合并或移出的</span>${dots}<span class="mn-agroup-n">${asideV.length} 条</span><span class="mn-chev${o ? ' down' : ''}">${I.ICON_CHEVRON}</span></button>`;
+                if (o) html += `<div class="mn-th-idle-list">${asideV.map(t => `<div class="mn-anchor mn-anchor-off">${pearl}${kindTag(t.k)}${dots}<span class="mn-anchor-main"><span class="mn-anchor-text">${esc(t.t)}</span><span class="mn-anchor-meta">${DUP_RE.test(String(t.result)) ? '和另一条重复,已合并' : '不算伏笔'}</span></span><button class="mn-linkbtn" data-action="th-reopen" data-id="${esc(t.id)}">恢复</button></div>`).join('')}</div>`;
+            }
+            return html + '</section>';
+        }
+        if (!open.length) return html + `<section class="mn-empty mn-th-empty"><p>${THREAD_EMPTY}</p></section>`;
+        // 排序:有待确认的 > 点亮的 > 其余按最近活动从新到旧(同样活跃的来源靠后的在前)。
+        // 久未提起:和注入同一个划分(splitIdleThreads + threadRanked):参与排名的是已折叠的或带原话的、没点亮的线。
+        const act = new Map(open.map(t => [t.id, threadActivity(c, t)]));
+        const idle = new Set(splitIdleThreads(open.filter(threadRanked), t => act.get(t.id)).idle.filter(t => !t.ask)); // 有待确认的排在最前,不收进这一组
+        const rank = (t) => (t.ask ? 0 : t.lit ? 1 : 2);
+        const sorted = byKind(open.map((t, i) => ({ t, i })).sort((a, b) => rank(a.t) - rank(b.t) || act.get(b.t.id) - act.get(a.t.id) || b.i - a.i).map(x => x.t));
+        const idleN = sorted.filter(t => idle.has(t)).length;
+        html += `<section class="mn-sec mn-th-list"><p class="mn-hint mn-th-lead">最近有动静的线每一轮都会用一句话提醒模型。点亮的那条,会连同埋下时的原文一起交过去,直到你取消或它收好;最多同时点亮 ${THREAD_LIT_MAX} 条。</p>`;
+        html += sorted.length ? sorted.filter(t => !idle.has(t)).map(t => threadRow(c, t)).join('') : NO_KIND;
+        if (idleN) {
+            const o = ui.thIdleOpen;
+            html += `<button class="mn-agroup mn-th-idle" data-action="th-idle" aria-expanded="${o}"><span class="mn-tag">久未提起</span>${dots}<span class="mn-agroup-n">${idleN} 条</span><span class="mn-chev${o ? ' down' : ''}">${I.ICON_CHEVRON}</span></button>`;
+            if (o) html += `<div class="mn-th-idle-list">${sorted.filter(t => idle.has(t)).map(t => threadRow(c, t)).join('')}</div>`;
+            html += '<p class="mn-hint">很久没被提到的线先不占每轮的提醒;正文里一出现相关的词,它会带着原文回来。</p>';
+        }
+        return html + '</section>';
     }
 
     function selectHtml(key, value, options) {
@@ -563,7 +737,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             ${numField('foldThreshold', '折叠阈值(tokens)', s.foldThreshold, { min: 500, step: 100, hint: '未折叠札记合计超过它就折叠最早的一半' })}
             ${numField('preludeBudget', '前情上限(tokens)', s.preludeBudget, { min: 1000, max: 50000, step: 500, hint: '前情超过它时,把最早的两篇合并成一篇;越近的篇章保留越多细节' })}
             ${numField('batchMaxRounds', '补建每批轮数上限', s.batchMaxRounds, { min: 1, max: 40 })}
-            ${numField('maxPoints', '每则札记的必留点上限', s.maxPoints, { min: 0, max: 10, hint: '台词、物品、数字、称呼、约定、伏笔;0 = 不收' })}
+            ${numField('maxPoints', '每则札记的必留点上限', s.maxPoints, { min: 0, max: 10, hint: '台词、物品、数字、称呼、推测;伏笔、约定、心愿另算;0 = 都不收' })}
             ${numField('memoryVersions', '折叠版本保留数', s.memoryVersions, { min: 1, max: 10, hint: '可连续撤销的次数;前情篇章合并、整理锚点也各占一版' })}
             <div class="mn-field"><span class="mn-field-label">额外剔除的标签</span>
                 <input class="mn-input" type="text" data-set="excludeTags" value="${esc(s.excludeTags)}" placeholder="逗号分隔,如 status, panel" spellcheck="false">
@@ -582,7 +756,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             ${numField('recallMax', '召回旧记录条数', s.recallMax, { min: 0, max: 10, hint: '最近几层提到某段旧记录的关键词时,把那段记录带回来;你最新一楼点名的那段优先,并附上原楼层里含关键词的段落;0 = 关闭' })}
             ${numField('timelineInjectLines', '时间线注入条数', s.timelineInjectLines, { min: 0, max: 200, hint: '0 = 全部注入(默认);填数字则只注入最近这么多条,更早的交给前情' })}
             ${numField('injectWarnTokens', '注入偏长提醒线(tokens)', s.injectWarnTokens, { min: 1000, max: 200000, step: 500, hint: '上次注入超过它,首页的注入卡片会标黄' })}
-            ${numField('injectBudgetPct', '预算(占上下文 %)', Math.round(s.injectBudgetRatio * 100), { min: 1, max: 80, hint: '超了先丢最旧的札记,再丢最旧的非伏笔锚点;分节不裁' })}
+            ${numField('injectBudgetPct', '预算(占上下文 %)', Math.round(s.injectBudgetRatio * 100), { min: 1, max: 80, hint: '超了先丢最旧的札记,再丢最旧的锚点;分节和伏笔页的线不裁' })}
         </section>
         <section class="mn-group">${secHead('生成模型')}
             <label class="mn-field"><span class="mn-field-label">连接</span>${selectHtml('profileId', s.profileId, [['', '跟随酒馆当前连接'], ...profiles.map(p => [p.id, p.name])])}<span class="mn-hint">指定 Connection Profile 后,记录和折叠不占用主连接</span></label>
@@ -681,6 +855,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         else if (ui.search.open) content = searchPage(c);
         else if (page === 'home') content = homePage(c, s);
         else if (page === 'capsules') content = capsulesPage(c, s);
+        else if (page === 'threads') content = threadsPage(c);
         else if (page === 'memory') content = memoryPage(c, s);
         else content = settingsPage(c, s);
         const scroller = body;
@@ -689,7 +864,12 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         root.querySelector('.mn-head-search')?.classList.toggle('on', ui.search.open);
         root.querySelector('.mn-main').innerHTML = content;
         root.querySelector('.mn-main').scrollTop = top;
-        root.querySelector('.mn-tabs').innerHTML = TABS.map(t => `<button class="mn-tab${t.id === page ? ' active' : ''}" data-action="tab" data-page="${t.id}" aria-current="${t.id === page}"><span class="mn-tab-ico">${t.icon}</span><span class="mn-tab-label">${t.label}</span><span class="mn-tab-dot"></span></button>`).join('');
+        // 伏笔页签:有待确认的线时小圆点亮成空心圈(当前页的点是实心;两样都有时是带圈的实心点)
+        const asks = c.chatMetadata ? pendingAskCount(peekData(c)) : 0;
+        root.querySelector('.mn-tabs').innerHTML = TABS.map(t => {
+            const ask = t.id === 'threads' && asks > 0;
+            return `<button class="mn-tab${t.id === page ? ' active' : ''}${ask ? ' ask' : ''}" data-action="tab" data-page="${t.id}" aria-current="${t.id === page}"${ask ? ` aria-label="${t.label}(${asks} 条等你确认)"` : ''}><span class="mn-tab-ico">${t.icon}</span><span class="mn-tab-label">${t.label}</span><span class="mn-tab-dot"></span></button>`;
+        }).join('');
         const toastEl = root.querySelector('.mn-toast');
         toastEl.textContent = ui.toast; toastEl.classList.toggle('show', !!ui.toast);
         if (ui.factsFocus) { // 从锚点、提醒钉过来:滚到事实块,光标落在追加的那一行末尾
@@ -697,6 +877,10 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             root.querySelector('[data-block="facts"]')?.scrollIntoView?.({ block: 'start' });
             const ta = root.querySelector('textarea[data-edit="facts"]');
             if (ta) { ta.focus({ preventScroll: true }); ta.setSelectionRange(ta.value.length, ta.value.length); }
+        }
+        if (ui.secFocus) { // 刚点了某一节的笔:光标放进这一节的文本框,不滚动页面
+            ui.secFocus = false;
+            root.querySelector('textarea[data-edit="sec"]')?.focus({ preventScroll: true });
         }
     }
 
@@ -742,7 +926,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 const sv = ui.search;
                 if (sv.open || !c.chatMetadata) return;
                 sv.open = true; sv.backTop = body.scrollTop; pendingTop = 0;
-                ui.editingCap = null; ui.editingMem = false; ui.editingFacts = false; ui.confirmDel = null;
+                ui.editingCap = null; ui.editingSec = null; ui.editingFacts = false; ui.confirmDel = null;
                 render();
                 if (!sv.results && !sv.busy) root.querySelector('input[data-search="q"]')?.focus(); // 还没有结果:直接可以打字
                 return;
@@ -753,7 +937,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             case 'search-snips': ui.search.cards.add(Number(el.dataset.floor)); render(); return;
             case 'tab':
                 if (ui.search.open) { ui.search.open = false; pendingTop = el.dataset.page === page ? ui.search.backTop : 0; } // 点页签也等于关掉搜索视图
-                page = el.dataset.page; ui.editingCap = null; ui.editingMem = false; ui.editingFacts = false; ui.confirmDel = null; render(); return;
+                page = el.dataset.page; ui.editingCap = null; ui.editingSec = null; ui.editingFacts = false; ui.confirmDel = null; render(); return;
             case 'toggle-auto': s.autoRecord = !s.autoRecord; saveSettings(c); if (s.autoRecord) kick(c, 0); render(); return;
             case 'backfill': {
                 render(); const r = await startBackfill(c); if (r?.skipped) toast('有任务正在进行'); render(); return;
@@ -769,14 +953,14 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 if (!ui.confirmClear) { ui.confirmClear = true; render(); setTimeout(() => { ui.confirmClear = false; if (isOpen()) render(); }, 4000); return; }
                 ui.confirmClear = false;
                 const r = clearChatData(c);
-                ui.expanded.clear(); ui.editingCap = null; ui.editingMem = false; ui.editingFacts = false; ui.confirmDel = null;
+                ui.expanded.clear(); ui.editingCap = null; ui.editingSec = null; ui.editingFacts = false; ui.confirmDel = null;
                 toast(r?.skipped ? '有任务正在进行,请先停止' : `已清除${r.unhidden ? `,恢复了 ${r.unhidden} 层` : ''}`);
                 return;
             }
             case 'toggle-cap': ui.expanded.has(id) ? ui.expanded.delete(id) : ui.expanded.add(id); ui.confirmDel = null; render(); return;
             case 'more-caps': ui.capLimit += 30; render(); return;
             case 'edit-cap': ui.editingCap = id; render(); return;
-            case 'cancel-edit': ui.editingCap = null; ui.editingMem = false; render(); return;
+            case 'cancel-edit': ui.editingCap = null; ui.editingSec = null; render(); return;
             case 'save-cap': {
                 const d = peekData(c), cap = d?.capsules.find(x => x.id === id);
                 if (cap) {
@@ -809,8 +993,56 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 catch (err) { toast('重写失败:' + (err?.message || err)); }
                 render(); return;
             }
-            case 'edit-mem': ui.editingMem = true; render(); return;
-            case 'edit-facts': ui.editingFacts = true; ui.factsDraft = factsOf(peekData(c)).join('\n'); ui.factsHint = ''; render(); return;
+            case 'edit-sec': {
+                const mem = peekData(c)?.memory;
+                if (!mem || !MEM_SHOWN.includes(el.dataset.key)) return;
+                ui.editingSec = el.dataset.key; ui.secDraft = sectionEditText(c, mem, el.dataset.key); ui.secFocus = true;
+                ui.editingFacts = false; ui.factsHint = '';
+                render(); return;
+            }
+            case 'save-sec': {
+                const key = ui.editingSec;
+                const ta = root.querySelector('textarea[data-edit="sec"]');
+                if (key && ta) await saveSection(c, key, ta.value);
+                ui.editingSec = null; ui.secDraft = ''; render(); return;
+            }
+            case 'mem-jump': {
+                const el2 = root.querySelector(`[data-block="${el.dataset.key}"]`);
+                if (!el2) return;
+                // 自己算滚动量,不用 scrollIntoView:真酒馆的页面带 transform,scrollIntoView 可能连外层一起滚
+                const bar = root.querySelector('.mn-jump');
+                const off = el2.getBoundingClientRect().top - body.getBoundingClientRect().top - (bar ? bar.offsetHeight : 0) - 6;
+                body.scrollTop += off;
+                return;
+            }
+            case 'toggle-person': { const k = el.dataset.key; ui.peopleOpen.has(k) ? ui.peopleOpen.delete(k) : ui.peopleOpen.add(k); render(); return; }
+            case 'toggle-idle-people': ui.peopleIdleOpen = !ui.peopleIdleOpen; render(); return;
+            case 'th-view': ui.thView = el.dataset.view === 'done' ? 'done' : 'open'; pendingTop = 0; render(); return;
+            case 'th-kind': ui.thKind = el.dataset.kind || ''; ui.thLimit = 20; render(); return;
+            case 'th-toggle': ui.thOpen.has(id) ? ui.thOpen.delete(id) : ui.thOpen.add(id); render(); return;
+            case 'th-idle': ui.thIdleOpen = !ui.thIdleOpen; render(); return;
+            case 'th-more': ui.thLimit += 20; render(); return;
+            case 'th-light': {
+                const r = setThreadLit(c, id);
+                if (r === 'limit') toast(`最多同时点亮 ${THREAD_LIT_MAX} 条`); else render();
+                return;
+            }
+            case 'th-confirm': confirmThread(c, id); ui.thOpen.delete(id); render(); return;
+            case 'th-deny': denyThread(c, id); render(); return;
+            case 'th-close':
+                if (closeThread(c, id)) { ui.thOpen.delete(id); render(); } else toast('折叠过一次之后才能手动标记');
+                return;
+            case 'th-drop':
+                if (dropThread(c, id)) { ui.thOpen.delete(id); render(); } else toast('折叠过一次之后才能手动标记');
+                return;
+            case 'th-aside': ui.thAsideOpen = !ui.thAsideOpen; render(); return;
+            case 'th-reopen': reopenThread(c, id); render(); return;
+            case 'th-pin': {
+                const t = openThreads(peekData(c)).find(x => x.id === id);
+                if (t) pinToFacts(c, t.t, FACTS_PIN_HINT);
+                return;
+            }
+            case 'edit-facts': ui.editingSec = null; ui.editingFacts = true; ui.factsDraft = factsOf(peekData(c)).join('\n'); ui.factsHint = ''; render(); return;
             case 'cancel-facts': ui.editingFacts = false; ui.factsHint = ''; render(); return;
             case 'save-facts': setFacts(c, root.querySelector('[data-edit="facts"]').value); ui.editingFacts = false; ui.factsHint = ''; render(); return;
             case 'pin-anchor': {
@@ -829,7 +1061,6 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 return;
             }
             case 'alerts-more': ui.alertsOpen = !ui.alertsOpen; render(); return;
-            case 'save-mem': await saveMemoryText(c, root.querySelector('[data-edit="mem"]').value); ui.editingMem = false; render(); return;
             case 'undo-fold': {
                 const ok = undoFold(c);
                 toast(ok ? `已撤销,还可撤销 ${undoableCount(peekData(c))} 次` : '没有可撤销的折叠');
@@ -980,6 +1211,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         root.addEventListener('change', onChange);
         root.addEventListener('input', (e) => {
             if (e.target?.dataset?.edit === 'facts') ui.factsDraft = e.target.value; // 重绘时编辑中的内容不丢
+            if (e.target?.dataset?.edit === 'sec') ui.secDraft = e.target.value;
             if (e.target?.dataset?.search === 'q') ui.search.q = e.target.value;
         });
         root.addEventListener('submit', (e) => { // 搜索框:回车和点搜索按钮都走这里
@@ -1012,7 +1244,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         try { mql?.removeEventListener?.('change', scheduleRender); } catch { /* ignore */ }
         mql = null;
         cancelAnimationFrame(raf); raf = 0;
-        ui.editingCap = null; ui.editingMem = false; ui.editingFacts = false; ui.confirmDel = null;
+        ui.editingCap = null; ui.editingSec = null; ui.editingFacts = false; ui.confirmDel = null;
     }
     function toggle() { isOpen() ? close() : open(); }
     function goto(p) { page = p; ui.search.open = false; if (isOpen()) render(); }

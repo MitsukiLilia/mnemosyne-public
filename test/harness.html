@@ -154,7 +154,7 @@ async function generateRaw({ prompt, systemPrompt, responseLength }) {
             } else {
                 for (const r of rounds) caps.push({ rounds: [r.n], title: `记录${r.n}`, text: `第${r.n}轮:` + r.body.replace(/\s+/g, ' ').slice(0, 40), points: fakePoints([r]), ...extraOf([r]) });
             }
-            return 'okay,下面是结果:\n```json\n' + JSON.stringify({ capsules: caps, ...(fx.conflictsFn ? { conflicts: fx.conflictsFn(rounds) } : {}) }) + '\n```';
+            return 'okay,下面是结果:\n```json\n' + JSON.stringify({ capsules: caps, ...(fx.conflictsFn ? { conflicts: fx.conflictsFn(rounds) } : {}), ...(fx.threadsFn ? { threads: fx.threadsFn(rounds) } : {}) }) + '\n```';
         }
         if (systemPrompt.includes('剧情记忆整理员')) {
             fx.calls.merge++;
@@ -177,7 +177,7 @@ async function generateRaw({ prompt, systemPrompt, responseLength }) {
             fx.lastTidy = prompt;
             if (fx.tidyFail && fx.tidyFail(fx.calls.tidy)) throw new Error('mock: 整理请求失败');
             const ids = [...prompt.split('【生效中的锚点】\n')[1].matchAll(/^\[([^\]]+)\] /gm)].map(m => m[1]);
-            return JSON.stringify({ resolved: fx.tidyFn ? fx.tidyFn(ids, fx.calls.tidy) : [] });
+            return JSON.stringify({ resolved: fx.tidyFn ? fx.tidyFn(ids, fx.calls.tidy) : [], ...(fx.tidyExtra ? fx.tidyExtra(prompt, fx.calls.tidy) : {}) }); // v0.8.0:tidyExtra 给顶层 threads
         }
         if (systemPrompt.includes('文字润色师')) {
             fx.calls.polish++;
@@ -214,6 +214,7 @@ const stateMod = await import('../core/state.js');
 const settingsMod = await import('../core/settings.js');
 const panelMod = await import('../ui/panel.js');
 const memMod = await import('../core/memory.js');
+const threadsMod = await import('../core/threads.js');
 const prescanMod = await import('../core/prescan.js');
 const extractMod = await import('../core/extract.js');
 const peopleMod = await import('../core/people.js');
@@ -258,7 +259,7 @@ async function resetWorld(opts = {}) {
     counters.saves = 0; ext.last = null; ext.calls = 0;
     Object.assign(fx, { blockAll: false, blockFloor: null, emptyOnce: 0, batchFail: false, mergeFail: false, polishFail: false, garbage: false, mergePairs: false, onBatch: null, delay: 0,
         pointsFn: null, resolveFn: null, draft: null, polishFn: null, lastBatch: '', lastMerge: '', lastPolish: '', shiftsFn: null, nowFn: null, mergeExtra: null, keysFn: null,
-        chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '',
+        chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '', tidyExtra: null,
         maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null, capsExtra: null, conflictsFn: null, systems: [], prompts: [] });
     fx.calls = { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0 }; fx.seen = new Map(); fx.llmMs = 0;
     world.presetName = ''; world.slash = undefined; world.parser = undefined; world.power = undefined; toasts.length = 0; llmMod.outputFallback.from = null;
@@ -777,8 +778,9 @@ T('T12 折叠:锚点 = points 去掉 resolved;润色核对', async () => {
     const anchors = memMod.activeAnchors(d);
     eq('T12.1 锚点 = 5×3 个点 − 1 条已撤下', anchors.length, 14);
     check('T12.2 retired 只记合法 id 与结果', Object.keys(d.memory.retired).join() === resolvedId && d.memory.retired[resolvedId] === '已送出', JSON.stringify(d.memory.retired));
-    check('T12.3 text 含「## 锚点」,不含已撤下条目,按类别分组', d.memory.text.includes('## 锚点\n[台词]'.slice(0, 5)) && !anchors.some(a => a.id === resolvedId)
-        && d.memory.text.indexOf('[物品]') < d.memory.text.indexOf('[数字]') && d.memory.text.indexOf('[数字]') < d.memory.text.indexOf('[伏笔]'), d.memory.text.slice(-200));
+    // v0.8.0:线(伏笔)单独成「## 伏笔与约定」一节,放在锚点之前
+    check('T12.3 text 含「## 锚点」,不含已撤下条目,按类别分组;伏笔在锚点之前单独一节', d.memory.text.includes('## 锚点\n[台词]'.slice(0, 5)) && !anchors.some(a => a.id === resolvedId)
+        && d.memory.text.indexOf('[物品]') < d.memory.text.indexOf('[数字]') && d.memory.text.indexOf('## 伏笔与约定\n[伏笔]') >= 0 && d.memory.text.indexOf('[伏笔]') < d.memory.text.indexOf('## 锚点'), d.memory.text.slice(-200));
     check('T12.4 合并请求带:当前分节/现有锚点/楼层范围/新锚点', ['【当前分节】', '【现有锚点】\n(无)', '1. #1–2 ', '【这批记录的新锚点】'].every(t => fx.lastMerge.includes(t)), fx.lastMerge.slice(0, 400));
     check('T12.5 text 与注入里没有被撤下的那条', !d.memory.text.includes(`] ${d.capsules.flatMap(c => c.points).find(p => p.id === resolvedId).t}\n`));
     fx.resolveFn = null;
@@ -1040,9 +1042,9 @@ T('T16 注入:锚点筛选与预算顺序', async () => {
     check('T16.9 预算紧:先丢札记(近期记录没了)', !v.includes('## 近期记录'), v.slice(0, 80));
     check('T16.10 再紧:丢最旧的非伏笔锚点,留下最新的', !v.includes('物品丙') && v.includes('物品填充39') && v.length < full, `len=${v.length}`);
     check('T16.11 伏笔与分节不裁', v.includes('[伏笔] 伏笔甲') && v.includes('前情正文'));
-    S({ injectBudgetRatio: 0.01 });
+    S({ injectBudgetRatio: 0.03 }); // v0.8.0:线一节多了一段说明且不被裁,太紧时锚点会全部被裁掉,这里放宽一点看「先丢最旧的」
     v = inject.refreshInject(ctxNow());
-    check('T16.12 预算更紧:分节与伏笔保住,最旧的非伏笔锚点先没', v.includes('前情正文') && v.includes('伏笔甲') && !v.includes('物品填充00') && !v.includes('约定乙') && v.includes('物品填充39'), v);
+    check('T16.12 预算更紧:分节与线(伏笔、约定)保住,最旧的锚点先没', v.includes('前情正文') && v.includes('伏笔甲') && v.includes('约定乙') && !v.includes('物品填充00') && v.includes('物品填充39'), v); // v0.8.0:约定是线,和伏笔一样不被裁
     S({ injectBudgetRatio: 0.25 });
     // 收发消息会重算注入
     const calls0 = ext.calls;
@@ -1236,7 +1238,12 @@ T('T21 提取模式:标签规则 / 取不到回退 LLM / 伏笔标签 / clues / 
     await loadTagged(5, (k) => tagged(k, `<fs>- 甲${k}\n- 乙${k}</fs>`));
     recorder.setSource(ctxNow(), { mode: 'extract', foreshadowTag: 'fs' });
     await backfillAll();
-    check('T21.12 伏笔点数受 maxPoints 限制', data().capsules.every(c => c.points.length === 1));
+    check('T21.12 伏笔是线:不受 maxPoints 限制,按线的名额收(v0.8.0)', data().capsules.every(c => c.points.length === 2), JSON.stringify(data().capsules.map(c => c.points.length)));
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false, maxPoints: 0 });
+    await loadTagged(5, (k) => tagged(k, `<fs>- 甲${k}\n- 乙${k}</fs>`));
+    recorder.setSource(ctxNow(), { mode: 'extract', foreshadowTag: 'fs' });
+    await backfillAll();
+    check('T21.12b maxPoints = 0 时线也不收', data().capsules.length > 0 && data().capsules.every(c => c.points.length === 0));
 });
 
 T('T21b 提取模式:details 规则 / 多 AI 楼拼接 / 自动记录的积压上限只管 LLM', async () => {
@@ -1459,14 +1466,14 @@ T('T27 注入统计:各部分之和 = 总数;被筛原因;宏模式也记录', a
     check('T27.1 各部分 token 之和与总数一致,键齐全', sum === st.tokens && st.tokens > 0 && inject.PART_KEYS.every(k => k in st.parts), JSON.stringify(st.parts));
     const why = Object.fromEntries(st.anchorsOut.map(o => [o.id, o.why]));
     check('T27.2 没提到 → recent;锚点太多且无 key → keyless', why[`${c0.id}:2`] === 'recent' && why[`${c0.id}:3`] === 'keyless' && why[`${c0.id}:12`] === 'keyless', JSON.stringify(st.anchorsOut.slice(0, 4)));
-    check('T27.3 注入了的在 anchorsIn(伏笔、提到的物品)', st.anchorsIn.includes(`${c0.id}:0`) && st.anchorsIn.includes(`${c0.id}:1`) && st.peopleIn.join() === '人甲');
+    check('T27.3 注入了的在 anchorsIn(提到的物品);伏笔在 threads.open(v0.8.0 单独一节)', !st.anchorsIn.includes(`${c0.id}:0`) && st.threads.open.includes(`${c0.id}:0`) && st.anchorsIn.includes(`${c0.id}:1`) && st.peopleIn.join() === '人甲');
     check('T27.4 ts 与人物统计', st.ts > 0 && st.peopleOut === 0);
     S({ injectBudgetRatio: 0.01 });
     // 补一些带 key 且被提到的物品,让预算裁剪生效
     for (let i = 0; i < 20; i++) c0.points.push(mk(50 + i, '物品', '物品填充' + i, '丙丙'));
     inject.refreshInject(ctxNow());
     st = inject.injectStats.last;
-    check('T27.5 预算裁剪的锚点原因是 budget,伏笔不被裁', st.anchorsOut.some(o => o.why === 'budget') && st.anchorsIn.includes(`${c0.id}:0`) && st.parts.prelude > 0);
+    check('T27.5 预算裁剪的锚点原因是 budget,伏笔不被裁', st.anchorsOut.some(o => o.why === 'budget') && st.threads.open.includes(`${c0.id}:0`) && st.parts.threads > 0 && st.parts.prelude > 0);
     S({ injectBudgetRatio: 0.25 });
     // 宏模式
     S({ injectMode: 'macro' });
@@ -1914,10 +1921,11 @@ T('T33 M4 防失忆:前情分篇章', async () => {
     check('T33.6d 删掉标记:整段当一篇 gen=1,范围取原来第一篇起点和最后一篇终点', m.chapters.length === 1 && m.chapters[0].gen === 1 && m.chapters[0].fromId === c0.fromId && m.chapters[0].toId === c1.toId
         && m.chapters[0].text.includes('手动改过的第二篇') && m.chapters[0].text.includes(c0.text.slice(0, 20)));
     api.panel.open('memory'); api.panel.renderNow();
-    document.getElementById('mnemosyne-host').shadowRoot.querySelector('[data-action="edit-mem"]').click();
+    document.getElementById('mnemosyne-host').shadowRoot.querySelector('[data-action="edit-sec"][data-key="prelude"]').click();
     await new Promise(r => setTimeout(r, 20));
     const sr = document.getElementById('mnemosyne-host').shadowRoot;
-    check('T33.6e 编辑框:前情带 ### #楼号,提示补了一句', sr.querySelector('[data-edit="mem"]').value.includes('### #1–') && sr.textContent.includes('每篇以 ### #楼号 开头,请保留这一行'));
+    check('T33.6e 前情这一节的编辑框:带 ### #楼号,提示补了一句;不含其他节的标题', sr.querySelector('[data-edit="sec"][data-key="prelude"]').value.includes('### #1–') && sr.textContent.includes('每篇以 ### #楼号 开头,请保留这一行')
+        && !/^## /m.test(sr.querySelector('[data-edit="sec"]').value));
     api.panel.close();
 
     // 面板:分篇
@@ -1980,7 +1988,8 @@ T('T33b M4 防失忆:关键词召回', async () => {
     const rg = idxOfCap(cap3);
     const st = inject.injectStats.last;
     check('T33.10b 召回:出现「## 相关的旧记录」、楼号、标题、正文', v.includes('## 相关的旧记录') && v.includes(`· #${rg.fi + 1}–${rg.ti + 1} ${cap3.title}:${cap3.text}`), v.slice(-400));
-    check('T33.10c 位置在锚点之后、近期记录之前', v.indexOf('## 锚点') >= 0 && v.indexOf('## 锚点') < v.indexOf('## 相关的旧记录') && v.indexOf('## 相关的旧记录') < v.indexOf('## 近期记录'));
+    // 这组札记只有伏笔:v0.8.0 起它们在「## 伏笔与约定」一节,不在锚点节
+    check('T33.10c 位置在锚点(伏笔与约定)之后、近期记录之前', v.indexOf('## 伏笔与约定') >= 0 && v.indexOf('## 伏笔与约定') < v.indexOf('## 相关的旧记录') && v.indexOf('## 相关的旧记录') < v.indexOf('## 近期记录'));
     check('T33.10d injectStats.last.recall 记录命中词;parts.recall>0 且各部分之和 = 总数', st.recall.length === 1 && st.recall[0].id === cap3.id && st.recall[0].range === `#${rg.fi + 1}–${rg.ti + 1}` && st.recall[0].hits.join() === '旅店3号,钥匙3'
         && st.parts.recall > 0 && Object.values(st.parts).reduce((a, b) => a + b, 0) === st.tokens, JSON.stringify(st.recall));
     // 面板首页明细
@@ -2033,7 +2042,7 @@ T('T33b M4 防失忆:关键词召回', async () => {
     const t0 = inject.injectStats.last.tokens;
     S({ recallMax: 3, injectBudgetRatio: (t0 + 0.5) / 8192 });
     v = inject.refreshInject(ctxNow());
-    check('T33.12 超预算:先丢召回(近期记录和锚点仍在)', !v.includes('相关的旧记录') && inject.injectStats.last.recall.length === 0 && v.includes('## 近期记录') && v.includes('## 锚点') && inject.injectStats.last.tokens === t0, `t0=${t0} now=${inject.injectStats.last.tokens}`);
+    check('T33.12 超预算:先丢召回(近期记录和锚点仍在)', !v.includes('相关的旧记录') && inject.injectStats.last.recall.length === 0 && v.includes('## 近期记录') && v.includes('## 伏笔与约定') && inject.injectStats.last.tokens === t0, `t0=${t0} now=${inject.injectStats.last.tokens}`);
     S({ injectBudgetRatio: 0.25 });
 
     // 索引缓存:数据不变不重建
@@ -2812,7 +2821,7 @@ T('T49 折叠请求:记录行带日期、固定外貌与称呼两段材料、提
     check('T49.9 时间线:楼层后带日期、没带日期的不补;当前状态以最新一条记录的日期为准', P.includes('在 #楼层 后面写上该日期(如「#3–8 8月19日 ……」);记录没带日期的不要自己补') && P.includes('故事内的时间以最新一条记录的日期为准') && !P.includes('不许自己推算') && !P.includes('原文有明确的时间说法'));
     check('T49.10 补充必留点的 d:优先固定外观,100 字', P.includes('优先写这件东西固定的外观(颜色、材质、形状、数量、上面的字或图案),其次才是来历和寓意,尽量用原文词句,100 字以内,只能取自该记录的线索'));
     const C = promptsMod.capsulePrompt(5);
-    check('T49.11 札记提示词物品 d:固定外观优先、100 字、补一条带 d 的物品必留点', C.includes('优先写这件东西固定的外观(颜色、材质、形状、数量、上面的字或图案),其次才是来历和寓意,尽量用原文词句,100 字以内') && C.includes('这件东西已经出现过、这一段才写到它的外观时,也可以为它记一条带 d 的物品必留点') && !C.includes('80 字以内'));
+    check('T49.11 札记提示词物品 d:固定外观优先、100 字、补一条带 d 的物品必留点', C.includes('优先写这件东西固定的外观(颜色、材质、形状、数量、上面的字或图案),其次才是来历和寓意,尽量用原文词句,100 字以内') && C.includes('这件东西已经出现过、这一段才写到它的外观时,也可以为它记一条带 d 的物品必留点') && !C.includes('尽量用原文词句,80 字以内')); // v0.8.0:原话 q 的上限是 80 字,这里只核物品 d 那一句
     check('T49.12 固定标签说明补「特征:」「称呼:」', promptsMod.langNote('ja').includes('「来由:」「特征:」「称呼:」') && promptsMod.langNote('en').includes('「特征:」「称呼:」'));
     check('T49.13 提示词没有真实作品/角色名(只用中性例子)', !/哈利|柯南|火影|鸣人|路飞/.test(C + P));
 });
@@ -2860,7 +2869,8 @@ T('T51 人物块带「特征」「称呼」:解析、筛选、注入、三种语
     check('T51.7 锚点行 `[称呼] ` 不被「称呼:」的替换误伤', (() => { S({ recordLang: 'ja' }); const t = promptsMod.localizeInjection('[称呼] 乙开始叫甲「前辈」\n称呼:叫乙「小乙」', 'ja'); S({ recordLang: 'zh' }); return t === '[呼び方] 乙开始叫甲「前辈」\n呼び方:叫乙「小乙」'; })());
     // 面板人物块
     api.panel.open('memory'); api.panel.renderNow();
-    const rows = [...sroot().querySelectorAll('.mn-person')][0];
+    await clickBtn('.mn-pp [data-action="toggle-person"]');
+    const rows = [...sroot().querySelectorAll('.mn-pp')][0];
     const labels = [...rows.querySelectorAll('.mn-lead-label')].map(e => e.textContent);
     check('T51.8 长期记忆页人物块显示五行(含特征、称呼)', labels.join() === '倾向,当前,来由,特征,称呼', labels.join());
     api.panel.close();
@@ -2893,8 +2903,15 @@ T('T52 「已记下的固定信息」:只带这一批提到的人和物、封顶
     await eventSource.emit(eventTypes.CHAT_CHANGED, 'chat-' + Math.random());
     const dd = stateMod.ensureData(ctxNow());
     Object.assign(dd, { capsules: mkData().capsules.map(c => ({ ...c, fromId: 'none', toId: 'none', text: '', tokens: 0 })), memory: { ...mkData().memory, sections: { prelude: '前情。', people: mkData().memory.sections.people, now: '', timeline: '', open: '' } } });
+    fx.threadsFn = (rounds) => (rounds.some(r => r.n === 1) ? [{ id: 'cf:3', state: '收', round: 1, t: '玩偶还回去了' }, { id: '不存在:0', state: '收', round: 1, t: 'x' }] : []);
+    const notices0 = status.notices.length;
     await backfillAll();
-    check('T52.6 札记请求体带固定信息块(老陈、玩偶),不带没提到的', fx.lastBatch.includes('【已记下的固定信息】\n人物特征:\n- 老陈:左眼失明,眼眶有一道旧疤\n物品外观:\n- 那只玩偶:眼睛是绣上去的,耳朵垂着\n\n【第1轮】') && !fx.lastBatch.includes('栗色短发') && !fx.lastBatch.includes('银色怀表'), fx.lastBatch.slice(0, 300));
+    fx.threadsFn = null;
+    check('T52.6b 札记请求体带「没收的线」(带 id),排在对话之前', fx.lastBatch.includes('【没收的线】\n[cf:3] [约定] 玩偶的约定\n\n【第'), fx.lastBatch.slice(0, 300));
+    const ask52 = stateMod.ensureData(ctxNow()).memory.threadAsk?.['cf:3'];
+    check('T52.6c 记录模型报「收」:当场记成待确认(楼号 = 那一轮的最后一楼),线仍算没收,并弹出提示', ask52?.t === '玩偶还回去了' && ask52.at >= 1 && memMod.openThreads(stateMod.ensureData(ctxNow())).some(t => t.id === 'cf:3' && t.ask) && !stateMod.ensureData(ctxNow()).memory.threadAsk['不存在:0']
+        && status.notices.slice(0, Math.max(1, status.notices.length - notices0)).some(n => n.msg.includes('好像收了一条线') && n.msg.includes('玩偶的约定')), JSON.stringify([ask52, status.notices.map(n => n.msg)]));
+    check('T52.6 札记请求体带固定信息块(老陈、玩偶),不带没提到的', fx.lastBatch.includes('【已记下的固定信息】\n人物特征:\n- 老陈:左眼失明,眼眶有一道旧疤\n物品外观:\n- 那只玩偶:眼睛是绣上去的,耳朵垂着\n\n【没收的线】') && !fx.lastBatch.includes('栗色短发') && !fx.lastBatch.includes('银色怀表'), fx.lastBatch.slice(0, 300));
 });
 
 T('T53 conflicts → 提醒:楼号、round 不合法、fact/attr、30 条封顶、重写/作废/清除', async () => {
@@ -3507,16 +3524,19 @@ T('T64 面板里的楼号可点:札记、提醒、召回、长期记忆、锚点
     const mem = data().memory;
     mem.sections.people = "### 甲\n倾向:沉默\n当前:赶路\n来由:#4 甲's 事 → 变;#6–8 另一件事\n特征:左眼失明";
     mem.sections.timeline = '#2 到站\n#3–5 同行\n没有楼号的一行';
-    mem.sections.now = '地点:站台(见 #7)\n在场:甲\n颜色是 a#12 这样的不算';
+    mem.sections.now = '地点:站台\n在场:甲';
+    mem.sections.open = '去车站(见 #7)\n颜色是 a#12 这样的不算';
     memMod.rebuildText(data()); inject.refreshInject(ctxNow());
     api.panel.open('memory'); api.panel.renderNow();
+    if (!sroot().querySelector('.mn-pp.open')) await clickBtn('.mn-pp [data-action="toggle-person"]'); // 人物默认一行,点开才有来由
     const fl = (sel) => [...sroot().querySelectorAll(sel)].map(b => `${b.textContent}>${b.dataset.floor}`).join('|');
-    eq('T64.5 人物块「来由:#楼层」:#N 是 1 起的,下标 = N - 1;范围跳到起始楼;转义出来的 &#39; 不会被当成楼号', fl('.mn-person .mn-floor'), '#4>3|#6–8>5');
+    eq('T64.5 人物块「来由:#楼层」:#N 是 1 起的,下标 = N - 1;范围跳到起始楼;转义出来的 &#39; 不会被当成楼号', fl('.mn-pp .mn-floor'), '#4>3|#6–8>5');
     eq('T64.6 时间线行首的楼号', fl('[data-sec="timeline"] .mn-floor'), '#2>1|#3–5>2');
-    eq('T64.7 其他以「#数字」写出的楼号也转;紧挨字母数字的不算', fl('[data-sec="now"] .mn-floor'), '#7>6');
+    eq('T64.7 其他以「#数字」写出的楼号也转;紧挨字母数字的不算', fl('[data-sec="open"] .mn-floor'), '#7>6');
+    check('T64.7b「当前状态」一节照旧显示', !!sroot().querySelector('[data-sec="now"]'));
     const chapBtn = sroot().querySelector('.mn-chap-no .mn-floor');
     check('T64.8 前情每篇篇首的楼号', !!chapBtn && /^#\d+–\d+$/.test(chapBtn.textContent) && chapBtn.dataset.floor === String(Number(chapBtn.textContent.match(/#(\d+)/)[1]) - 1), chapBtn?.outerHTML);
-    check('T64.8b 人物块的文字没丢', sroot().querySelector('.mn-person').textContent.includes("甲's 事 → 变;") && sroot().querySelector('.mn-person').textContent.includes('左眼失明'));
+    check('T64.8b 人物块的文字没丢', sroot().querySelector('.mn-pp').textContent.includes("甲's 事 → 变;") && sroot().querySelector('.mn-pp').textContent.includes('左眼失明'));
     // 锚点列表
     if (sroot().querySelector('[data-action="toggle-akind"][data-kind="物品"]').getAttribute('aria-expanded') !== 'true') await clickBtn('[data-action="toggle-akind"][data-kind="物品"]');
     const item = memMod.activeAnchors(data()).find(a => a.k === '物品');
@@ -3526,9 +3546,13 @@ T('T64 面板里的楼号可点:札记、提醒、召回、长期记忆、锚点
     const afi = idxOfCap(item.cap).fi;
     eq('T64.9 锚点行:现状的 #楼号 和出处范围都可点', [...row.querySelectorAll('.mn-floor')].map(b => `${b.textContent.replace(/–\d+$/, '')}>${b.dataset.floor}`).join('|'), `#9>8|#${afi + 1}>${afi}`);
     // 编辑框里不含按钮标记
-    await clickBtn('[data-action="edit-mem"]');
-    const ta = sroot().querySelector('textarea[data-edit="mem"]');
-    check('T64.10 长期记忆编辑框里的文字一个字不改、不含按钮标记;编辑时页面上没有可点的楼号', ta.value.includes("来由:#4 甲's 事 → 变;#6–8 另一件事") && ta.value.includes('#2 到站') && !/mn-floor|<button|data-floor/.test(ta.value) && !sroot().querySelector('.mn-mem-sec .mn-floor'), ta.value.slice(0, 200));
+    await clickBtn('[data-action="edit-sec"][data-key="people"]');
+    let ta = sroot().querySelector('textarea[data-edit="sec"]');
+    check('T64.10 人物这一节的编辑框里的文字一个字不改、不含按钮标记;编辑的这一节没有可点的楼号', ta.value.includes("来由:#4 甲's 事 → 变;#6–8 另一件事") && !/mn-floor|<button|data-floor/.test(ta.value) && !sroot().querySelector('[data-sec="people"] .mn-floor'), ta.value.slice(0, 200));
+    await clickBtn('[data-action="cancel-edit"]');
+    await clickBtn('[data-action="edit-sec"][data-key="timeline"]');
+    ta = sroot().querySelector('textarea[data-edit="sec"]');
+    check('T64.10a 时间线这一节的编辑框原样', ta.value.includes('#2 到站') && !/mn-floor|<button|data-floor/.test(ta.value), ta.value);
     check('T64.10b 存档没有被改', data().memory.sections.people.includes("来由:#4 甲's 事 → 变;#6–8 另一件事"));
     await clickBtn('[data-action="cancel-edit"]');
     // ── 概览页:召回的旧记录 ──
@@ -3580,7 +3604,7 @@ T('T65 搜索视图:开关、状态保留、排序、分页、摘录展开、点
     main().scrollTop = 300;
     await clickBtn('[data-action="search-open"]');
     const inp = () => sroot().querySelector('input[data-search="q"]');
-    check('T65.1 进入搜索视图:主区域换成搜索框,页签栏保持原样', !!inp() && !sroot().querySelector('.mn-group') && sroot().querySelector('.mn-tab.active')?.dataset.page === 'settings' && sroot().querySelectorAll('.mn-tab').length === 4);
+    check('T65.1 进入搜索视图:主区域换成搜索框,页签栏保持原样', !!inp() && !sroot().querySelector('.mn-group') && sroot().querySelector('.mn-tab.active')?.dataset.page === 'settings' && sroot().querySelectorAll('.mn-tab').length === 5);
     check('T65.2 搜索框:form 包着 type=search / enterkeyhint=search 的输入框,右边一个搜索按钮(SVG)', inp().type === 'search' && inp().getAttribute('enterkeyhint') === 'search' && inp().closest('form')?.dataset.form === 'search'
         && inp().nextElementSibling?.type === 'submit' && !!inp().nextElementSibling.querySelector('svg'));
     check('T65.3 还没有结果时自动聚焦输入框', sroot().activeElement === inp());
@@ -3663,6 +3687,542 @@ T('T65 搜索视图:开关、状态保留、排序、分页、摘录展开、点
     check('T65.30 输入框聚焦时后台重绘照旧跳过', panelMod.panelStats.renders === n0 && inp().value === '打到一半' && sroot().activeElement === inp());
     inp().blur();
     api.panel.close(); jumpMod.resetJump(); removeChatDom();
+});
+
+// ════════ v0.8.0:线(约定、伏笔、心愿)——心愿、名额、原话、收/提、确认、点亮、注入 ════════
+
+T('T80 心愿类别、两个名额、原话 q 的规整与核对、提示词与标签', async () => {
+    const P = promptsMod;
+    check('T80.1 POINT_KINDS 有「心愿」,紧跟在「伏笔」之后;THREAD_KINDS 是约定、伏笔、心愿', P.POINT_KINDS.indexOf('心愿') === P.POINT_KINDS.indexOf('伏笔') + 1 && P.THREAD_KINDS.join() === '约定,伏笔,心愿' && P.isThreadKind('心愿') && !P.isThreadKind('推测'));
+    const raw = [];
+    for (let i = 0; i < 14; i++) raw.push({ k: ['约定', '伏笔', '心愿'][i % 3], t: `线${i}`, key: '' });
+    for (let i = 0; i < 7; i++) raw.push({ k: ['台词', '物品', '数字', '称呼', '推测'][i % 5], t: `点${i}`, key: '' });
+    const np = memMod.normalizePoints(raw, 5);
+    check('T80.2 名额分开数:线最多 12 条,其余五类按 maxPoints(5)', np.filter(p => P.isThreadKind(p.k)).length === 12 && np.filter(p => !P.isThreadKind(p.k)).length === 5, JSON.stringify(np.map(p => p.k)));
+    eq('T80.3 maxPoints = 0:线也不收', memMod.normalizePoints(raw, 0).length, 0);
+    const wish = memMod.normalizePoints([{ k: '心愿', t: '乙想去看一次灯塔', key: '灯塔', q: '  想去看一次\n灯塔。 ' }], 5)[0];
+    check('T80.4 心愿被规整;q 去首尾空白、压掉换行', wish?.k === '心愿' && wish.q === '想去看一次 灯塔。', JSON.stringify(wish));
+    const qs = memMod.normalizePoints([{ k: '物品', t: '一把伞', key: '伞', q: '不该收' }, { k: '约定', t: '长原话', key: '', q: '长'.repeat(81) }, { k: '伏笔', t: '空原话', key: '', q: '' }], 5);
+    check('T80.5 q 只属于线;超过 80 字或空串的不收', qs.every(p => !('q' in p)), JSON.stringify(qs));
+    // 原话核对:去掉空白后原样出现在来源楼层里才留;外面套了一对引号的去掉再比
+    const texts = ['甲在车站说:等雨停了,\n我们一起去灯塔。', '乙在便条上写着:想要一只玩偶。'];
+    const pts = [{ k: '约定', t: 'a', q: '等雨停了, 我们一起去灯塔。' }, { k: '心愿', t: 'b', q: '想要两只玩偶。' }, { k: '心愿', t: 'c', q: '「想要一只玩偶。」' }, { k: '伏笔', t: 'd' }];
+    const dropped = memMod.verifyQuotes(pts, texts);
+    check('T80.6 verifyQuotes:原样的留下、改写的只丢 q、外层引号去掉再比', dropped === 1 && pts[0].q && !('q' in pts[1]) && pts[1].t === 'b' && pts[2].q === '想要一只玩偶。' && !('q' in pts[3]), JSON.stringify(pts));
+    const C = P.capsulePrompt(5);
+    check('T80.7 札记提示词:八种类别、心愿的定义、q 的说明、两个名额与逐条收', C.includes('类别固定为下面八种之一') && C.includes('- 心愿:某个人自己许下、写下或说出口的愿望和憧憬') && C.includes('敌意、图谋、阴谋也不是心愿') && C.includes('日记、便条、清单上写的愿望也算')
+        && C.includes('q 必须是原文里连续出现的原样文字,不改写、不拼接、不翻译') && C.includes('三类合计每条记录最多 12 条') && C.includes('其余五类合计每条记录最多 5 条') && C.includes('逐条收,不要合并成一条概括') && C.includes('宁缺毋滥') && !C.includes('七种'), C.slice(0, 200));
+    check('T80.8 maxPoints = 0:提示词里线的名额也是 0', P.capsulePrompt(0).includes('三类合计每条记录最多 0 条'));
+    check('T80.9 折叠与整理提示词:三类线走 threads(收/提),resolved 只能因重复撤线', [P.PROMPT_FOLD_MERGE, P.PROMPT_ANCHOR_TIDY].every(t => t.includes('"threads":[') && t.includes('拿不准是不是收完了,一律标「提」') && t.includes('心愿已经真的实现,或本人明确放弃') && t.includes('当事人还不知情的,标「提」') && t.includes('除了重复,不要用 resolved 撤下约定、伏笔、心愿'))
+        && !P.PROMPT_FOLD_MERGE.includes('七种') && P.PROMPT_FOLD_MERGE.includes('⑨所有「没收的线」'));
+    check('T80.10 语言说明:固定标签含八个类别名、收/提、重复;原话保持原文', ['ja', 'en'].every(l => P.langNote(l).includes('k 的八个类别名(台词、物品、数字、称呼、约定、伏笔、心愿、推测)') && P.langNote(l).includes('state 的两个取值(收、提)') && P.langNote(l).includes('原话 q')));
+    const zh = '## 未结事项\nx\n\n## 伏笔与约定\n' + P.THREAD_HEADER + '\n[心愿] 想去灯塔｜原话:「想去看一次灯塔。」｜可能已在 #12 收过:到了灯塔｜用户打算近期回收\n[约定·已收] 借伞 → #6 还了';
+    const ja = P.localizeInjection(zh, 'ja'), en = P.localizeInjection(zh, 'en');
+    check('T80.11 日语:标题、类别(願い)、原话、待确认、点亮、已收都换掉', ja.includes('## 伏線と約束') && ja.includes('[願い] 想去灯塔｜原文どおり:「想去看一次灯塔。」｜#12 で回収済みかもしれない:到了灯塔｜ユーザーが近いうちに回収するつもり') && ja.includes('[約束·回収済み] 借伞') && !ja.includes(P.THREAD_HEADER) && ['原话', '收过', '已收', '用户打算'].every(w => !ja.includes(w)), ja);
+    check('T80.12 英语:Open Threads and Promises;未结事项改叫 Unresolved Matters;Wish', en.includes('## Open Threads and Promises') && en.includes('## Unresolved Matters') && en.includes('[Wish] 想去灯塔 | Exact words: 「想去看一次灯塔。」 | May already have been resolved at #12: 到了灯塔 | The user plans to resolve this soon') && en.includes('[Promise, resolved] 借伞'), en);
+});
+
+T('T81 记录:心愿与原话落库,改写过的原话被丢、线照留;线的名额与其余分开', async () => {
+    await resetWorld({ reserve: 3, maxPoints: 2 });
+    fx.pointsFn = () => {
+        const out = [{ k: '心愿', t: '想把围巾留着', key: '围巾', q: '她把围巾往上拉了拉' }, { k: '约定', t: '改写过的原话', key: '', q: '她把围巾往下拽了拽' }];
+        for (let i = 0; i < 12; i++) out.push({ k: '伏笔', t: `伏笔${++fx.seq}`, key: '' });
+        for (let i = 0; i < 4; i++) out.push({ k: '物品', t: `物品${++fx.seq}`, key: '' });
+        return out;
+    };
+    await loadHistory(5); await backfillAll();
+    const c = data().capsules[0];
+    const wish = c.points.find(p => p.k === '心愿'), bad = c.points.find(p => p.t === '改写过的原话');
+    check('T81.1 原样出现在来源楼层的 q 存进点里', wish?.q === '她把围巾往上拉了拉' && wish.id && wish.at === c.toId, JSON.stringify(wish));
+    check('T81.2 改写过的 q 被丢掉,这条线照留', bad && !('q' in bad), JSON.stringify(bad));
+    check('T81.3 名额:线 12 条、其余 2 条(maxPoints=2)', c.points.filter(p => promptsMod.isThreadKind(p.k)).length === 12 && c.points.filter(p => !promptsMod.isThreadKind(p.k)).length === 2, JSON.stringify(c.points.map(p => p.k)));
+    check('T81.4 札记提示词里有心愿与原话说明', fx.lastSystem.includes('- 心愿:') && fx.lastSystem.includes('q 字段(原话)'));
+    const open = memMod.openThreads(data());
+    check('T81.5 openThreads:未折叠札记里的线也算,带 id/k/t/key/q/来源札记/来源楼', open.length === data().capsules.length * 12 && open.every(t => !t.folded && t.cap && t.at && t.id && 'q' in t && Array.isArray(t.marks) && t.ask === null && t.lit === false) && open[0].q === '她把围巾往上拉了拉', String(open.length));
+    eq('T81.6 没有长期记忆时 closedThreads 为空', memMod.closedThreads(data()).length, 0);
+});
+
+T('T82 折叠与整理锚点:收→待确认、提→记号、resolved 只能因重复撤线;确认、否掉、撤销', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    fx.seq = 0;
+    fx.pointsFn = () => { const q = ++fx.seq; return [{ k: '伏笔', t: `伏笔${q}`, key: `灯塔${q}号` }, { k: '物品', t: `物品${q}`, key: `钥${q}匙` }]; };
+    await loadHistory(12); await backfillAll();
+    const nCaps = data().capsules.length;
+    await recorder.foldNowExclusive(ctxNow()); // 第一次:不报线
+    const lines = (p, title) => [...(p.split(title + '\n')[1] || '').split('\n\n【')[0].matchAll(/^\[([^\]]+)\] \[([^\]]+)\]/gm)].map(m => ({ id: m[1], k: m[2] }));
+    const firstThreads = lines(fx.lastMerge, '【没收的线】');
+    check('T82.1 折叠请求:「没收的线」含所有札记(含未折叠)里的线;两份锚点列表里没有线', firstThreads.length === nCaps && firstThreads.every(x => x.k === '伏笔')
+        && !lines(fx.lastMerge, '【现有锚点】').some(x => promptsMod.isThreadKind(x.k)) && !lines(fx.lastMerge, '【这批记录的新锚点】').some(x => promptsMod.isThreadKind(x.k)) && lines(fx.lastMerge, '【这批记录的新锚点】').length > 0, fx.lastMerge.slice(-600));
+    const folded1 = data().capsules.filter(c => c.folded);
+    const tid = (cap) => cap.points.find(p => p.k === '伏笔').id;
+    const T0 = tid(folded1[0]), T1 = tid(folded1[1]), T2 = tid(folded1[2]), T3 = tid(folded1[3]);
+    const itemId = folded1[0].points.find(p => p.k === '物品').id;
+    // 第二次折叠:这批覆盖的楼号范围
+    const batch2 = data().capsules.filter(c => !c.folded).slice(0, Math.max(1, Math.floor(data().capsules.filter(c => !c.folded).length / 2)));
+    const lo = idxOfCap(batch2[0]).fi + 1, hi = idxOfCap(batch2[batch2.length - 1]).ti + 1;
+    fx.mergeExtra = () => ({ threads: [{ id: T0, state: '收', at: lo, t: '在灯塔下揭晓' }, { id: T1, state: '提', at: 9999, t: '又提到了' }, { id: '不存在:0', state: '收', at: lo, t: 'x' }, { id: T2, state: '乱写', at: lo, t: 'x' }] });
+    fx.resolveFn = () => [{ id: T2, result: '已揭晓' }, { id: T3, result: '重复' }, { id: itemId, result: '已用掉' }];
+    const before = JSON.stringify(data().memory);
+    await recorder.foldNowExclusive(ctxNow());
+    let m = data().memory;
+    check('T82.2 「收」只产生待确认(楼号落在这批范围里),线仍算没收', m.threadAsk?.[T0]?.at === lo && m.threadAsk[T0].t === '在灯塔下揭晓' && memMod.openThreads(data()).some(t => t.id === T0 && t.ask) && m.retired[T0] === undefined, JSON.stringify(m.threadAsk));
+    check('T82.3 「提」记进记号;楼号不在范围内按这批最后一楼算', m.threadMarks?.[T1]?.length === 1 && m.threadMarks[T1][0].at === hi && m.threadMarks[T1][0].t === '又提到了', JSON.stringify(m.threadMarks));
+    check('T82.4 resolved:线因非重复原因被过滤,因重复照撤;非线的锚点照常撤', m.retired[T2] === undefined && m.retired[T3] === '重复' && m.retired[itemId] === '已用掉' && !m.threadAsk['不存在:0'], JSON.stringify(m.retired));
+    let v = inject.refreshInject(ctxNow());
+    check('T82.5 注入:待确认的线行尾带「可能已在 #N 收过」', v.includes(`[伏笔] 伏笔${folded1[0].points[0].t.replace('伏笔', '')}｜可能已在 #${lo} 收过:在灯塔下揭晓`), v.split('## 伏笔与约定')[1]?.slice(0, 300));
+    // 撤销折叠:待确认和记号一起退回
+    fold.undoFold(ctxNow());
+    check('T82.6 撤销折叠:待确认、记号、重复撤下一起退回', JSON.stringify(data().memory) === before && !data().memory.threadAsk?.[T0] && !data().memory.threadMarks?.[T1], JSON.stringify(data().memory.threadAsk));
+    await recorder.foldNowExclusive(ctxNow()); // 再折一次,恢复到有待确认的状态
+    m = data().memory;
+    // 连上
+    check('T82.7 连上:撤下、结果用 t、记下楼号、待确认清掉', threadsMod.confirmThread(ctxNow(), T0) === true && data().memory.retired[T0] === '在灯塔下揭晓' && data().memory.threadEnd[T0].at === lo && !data().memory.threadAsk[T0]
+        && !memMod.openThreads(data()).some(t => t.id === T0) && memMod.closedThreads(data())[0].id === T0 && memMod.closedThreads(data())[0].end.at === lo);
+    eq('T82.8 没有待确认时「连上」返回 false', threadsMod.confirmThread(ctxNow(), T1), false);
+    // 整理锚点:收 / 否掉 / 更靠后再问
+    fx.mergeExtra = null; fx.resolveFn = null;
+    const last = idxOfCap(data().capsules.filter(c => c.folded).slice(-1)[0]).ti + 1;
+    fx.tidyExtra = () => ({ threads: [{ id: T1, state: '收', at: 5, t: '揭晓了' }] });
+    let r = await recorder.tidyAnchorsExclusive(ctxNow());
+    check('T82.9 整理锚点的「收」也只产生待确认;请求里有「没收的线」且含未折叠札记的线', data().memory.threadAsk[T1]?.at === 5 && fx.lastTidy.includes('【没收的线】') && lines(fx.lastTidy, '【没收的线】').length === memMod.openThreads(data()).length && !lines(fx.lastTidy, '【生效中的锚点】').some(x => promptsMod.isThreadKind(x.k)), JSON.stringify(r));
+    check('T82.10 还没收:待确认清掉,记下被否掉的楼', threadsMod.denyThread(ctxNow(), T1) === true && !data().memory.threadAsk[T1] && data().memory.threadNo[T1] === 5 && memMod.openThreads(data()).some(t => t.id === T1));
+    await recorder.tidyAnchorsExclusive(ctxNow());
+    check('T82.11 同一楼不再问', !data().memory.threadAsk[T1]);
+    fx.tidyExtra = () => ({ threads: [{ id: T1, state: '收', at: 4, t: '更早' }] });
+    await recorder.tidyAnchorsExclusive(ctxNow());
+    check('T82.12 更早的楼也不问', !data().memory.threadAsk[T1]);
+    fx.tidyExtra = () => ({ threads: [{ id: T1, state: '收', at: 7, t: '更靠后' }] });
+    await recorder.tidyAnchorsExclusive(ctxNow());
+    check('T82.13 更靠后的楼会再问', data().memory.threadAsk[T1]?.at === 7 && data().memory.threadAsk[T1].t === '更靠后');
+    // 提:最多 3 个,留最新的;楼号超出范围按最后一楼
+    const marks0 = JSON.stringify(data().memory.threadMarks || {});
+    const s2 = inject.threadFloor(ctxNow(), memMod.openThreads(data()).find(t => t.id === T2)); // 埋下的那一楼及更早不算「提」
+    fx.tidyExtra = () => ({ threads: [s2, s2 + 1, s2 + 2, s2 + 3, s2 + 4].map(at => ({ id: T2, state: '提', at, t: `第${at}楼提到` })).concat([{ id: T3, state: '提', at: 2, t: '已撤下的线' }]) });
+    fx.tidyFn = (ids) => [{ id: T2, result: '已揭晓' }, { id: tid(folded1[4]), result: '随事件结束' }];
+    await recorder.tidyAnchorsExclusive(ctxNow());
+    const mk = data().memory.threadMarks[T2];
+    check('T82.14 记号最多 3 个,留最新的;埋下的那一楼不记', mk.length === 3 && mk.map(x => x.at).join() === [s2 + 2, s2 + 3, s2 + 4].join(), JSON.stringify(mk) + ' src=' + s2);
+    check('T82.15 已收的线不收报告;整理锚点的 resolved 也不能撤线', !data().memory.threadMarks[T3] && data().memory.retired[T2] === undefined && data().memory.retired[tid(folded1[4])] === undefined);
+    fold.undoFold(ctxNow());
+    check('T82.16 撤销整理:记号退回', JSON.stringify(data().memory.threadMarks || {}) === marks0, JSON.stringify(data().memory.threadMarks));
+    void last;
+    fx.tidyExtra = null; fx.tidyFn = null; fx.pointsFn = null;
+});
+
+// 注入用的世界:前三则札记折叠,c0 里放 1 条约定 + 20 条伏笔,c2 里放 1 条借伞的约定;楼 1–2、5–6 的正文带上原话与关键词
+async function threadWorld() {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    fx.seq = 0;
+    fx.pointsFn = () => [{ k: '推测', t: `推测${++fx.seq}`, key: '' }];
+    await loadHistory(14);
+    chat[0].mes = '用户提到线词2、线词3和线词4。';
+    chat[1].mes = '甲在车站说:等雨停了,我们一起去灯塔。乙点了点头。';
+    chat[5].mes = '雨停了。甲把那把伞还给了乙,算是兑现了当初的约定。';
+    await backfillAll();
+    fx.pointsFn = null;
+    const d = data();
+    const [c0, c1, c2] = d.capsules;
+    [c0, c1, c2].forEach(c => { c.folded = true; });
+    putMemory({ prelude: '前情正文', open: '未结的一件事' });
+    const mk = (c, i, k, t, key, q) => ({ id: `${c.id}:${i}`, k, t, key, ...(q ? { q } : {}), at: c.toId });
+    c0.points = [mk(c0, 0, '约定', '一起去灯塔', '灯塔', '等雨停了,我们一起去灯塔。')];
+    for (let i = 0; i < 20; i++) c0.points.push(mk(c0, 10 + i, '伏笔', `线${i}`, `线词${i}`));
+    c2.points = [mk(c2, 0, '约定', '借伞的约定', '伞')];
+    c1.points = [mk(c1, 0, '推测', '甲猜乙要离开', '')];
+    memMod.rebuildText(d);
+    return { d, c0, c1, c2 };
+}
+
+T('T83 注入「伏笔与约定」:位置、常驻上限、久未提起、点亮、待确认、收好的线、摘录与上限、来源楼层不存在、语言', async () => {
+    const { d, c0, c1, c2 } = await threadWorld();
+    const ctx = ctxNow();
+    const L = c0.points[0].id, BORROW = c2.points[0].id;
+    let v = inject.refreshInject(ctx);
+    let st = inject.injectStats.last;
+    check('T83.1 位置:未结事项之后、锚点之前;锚点节不含线', v.indexOf('## 未结事项') < v.indexOf('## 伏笔与约定') && v.indexOf('## 伏笔与约定') < v.indexOf('## 锚点')
+        && !v.split('## 锚点')[1].split('## 近期记录')[0].match(/^\[(伏笔|约定|心愿)/m) && v.includes(promptsMod.THREAD_HEADER), v.slice(0, 900));
+    check('T83.2 统计:parts.threads 与 PART_KEYS;各部分之和 = 总数', inject.PART_KEYS.indexOf('threads') === inject.PART_KEYS.indexOf('open') + 1 && st.parts.threads > 0 && Object.values(st.parts).reduce((a, b) => a + b, 0) === st.tokens, JSON.stringify(st.parts));
+    check('T83.3 超过 15 条:最近活动的 15 条常驻,其余久未提起的不写', st.threads.open.length === 15 && st.threads.idle === 7 && st.threads.open.includes(BORROW) && v.includes('[伏笔] 线19') && !v.includes('[伏笔] 线0\n') && !v.includes('一起去灯塔'), JSON.stringify(st.threads));
+    const lastAi = chat.length - 1, lastUser = chat.length - 2;
+    const keepAi = chat[lastAi].mes, keepUser = chat[lastUser].mes;
+    chat[lastAi].mes = keepAi + '线词0';
+    v = inject.refreshInject(ctx);
+    check('T83.4 久未提起的线 key 出现在最近几层 → 回来', v.includes('[伏笔] 线0') && inject.injectStats.last.threads.open.includes(`${c0.id}:10`), inject.injectStats.last.threads.idle);
+    chat[lastAi].mes = keepAi;
+    // 点亮:常驻、行尾标记、下一行摘录
+    eq('T83.5 点亮一条久未提起的线', threadsMod.setThreadLit(ctx, L, true), true);
+    v = inject.refreshInject(ctx);
+    const litLineFull = '[约定] 一起去灯塔｜原话:「等雨停了,我们一起去灯塔。」｜用户打算近期回收';
+    const litLine = '[约定] 一起去灯塔｜用户打算近期回收'; // 附了原文摘录时,行里不再重复那句原话
+    const after = (s, line) => s.split(line + '\n')[1]?.split('\n')[0] || '';
+    check('T83.6 点亮的线常驻,带「用户打算近期回收」,下一行附含原话的原文摘录(行里不重复原话)', v.includes(litLine) && !v.includes(litLineFull) && after(v, litLine).startsWith(promptsMod.EXCERPT_LABEL) && after(v, litLine).includes('等雨停了,我们一起去灯塔。') && inject.injectStats.last.threads.excerpts[0] === L, after(v, litLine));
+    // 待确认:常驻,行尾带楼号
+    d.memory.threadAsk = { [`${c0.id}:11`]: { at: 9, t: '在旅店揭晓' } };
+    v = inject.refreshInject(ctx);
+    check('T83.7 有待确认的线不享受常驻(照常排名),写出来时行尾带「可能已在 #N 收过」', v.includes('[伏笔] 线1｜可能已在 #9 收过:在旅店揭晓') === inject.injectStats.last.threads.open.includes(`${c0.id}:11`) && !v.includes('[伏笔] 线1\n') && inject.injectStats.last.threads.open.length === 16, inject.injectStats.last.threads.open.length);
+    d.memory.threadAsk = { [BORROW]: { at: 6, t: '伞还回去了' } };
+    check('T83.8 连上借伞的约定', threadsMod.confirmThread(ctx, BORROW) === true);
+    v = inject.refreshInject(ctx);
+    check('T83.9 收好的线平时不注入', !v.includes('借伞的约定') && inject.injectStats.last.threads.closed.length === 0);
+    chat[lastAi].mes = keepAi + '她撑开了伞。';
+    v = inject.refreshInject(ctx);
+    const closedLine = '[约定·已收] 借伞的约定 → #6 伞还回去了';
+    check('T83.10 收好的线 key 出现在最近几层:写一行,不附摘录', v.includes(closedLine) && !after(v, closedLine).startsWith(promptsMod.EXCERPT_LABEL) && inject.injectStats.last.threads.closed[0] === BORROW, v.split('## 伏笔与约定')[1]?.slice(0, 500));
+    chat[lastAi].mes = keepAi;
+    chat[lastUser].mes = keepUser + '那把伞后来呢?';
+    v = inject.refreshInject(ctx);
+    const seg = v.split(closedLine + '\n')[1]?.split('\n') || [];
+    check('T83.11 用户点名:附埋和收两段原文摘录', seg[0]?.startsWith(promptsMod.EXCERPT_LABEL) && seg[1]?.startsWith(promptsMod.EXCERPT_LABEL) && seg[1].includes('伞') && inject.injectStats.last.threads.excerpts.includes(BORROW), seg.slice(0, 3).join(' / '));
+    // 摘录最多 3 条:点亮的优先
+    eq('T83.12 再点亮两条', [threadsMod.setThreadLit(ctx, `${c0.id}:12`, true), threadsMod.setThreadLit(ctx, `${c0.id}:13`, true)].join(), 'true,true');
+    v = inject.refreshInject(ctx);
+    st = inject.injectStats.last;
+    check('T83.13 摘录最多 3 条,点亮的优先于用户点名的收好的线', st.threads.excerpts.length === 3 && st.threads.excerpts.join() === [L, `${c0.id}:12`, `${c0.id}:13`].join() && !st.threads.excerpts.includes(BORROW) && v.includes(closedLine), JSON.stringify(st.threads.excerpts));
+    eq('T83.14 点亮上限 3 条', threadsMod.setThreadLit(ctx, `${c0.id}:14`, true), 'limit');
+    // 预算紧:摘录先丢,线的行不丢
+    S({ injectBudgetRatio: 0.01 });
+    v = inject.refreshInject(ctx);
+    check('T83.15 预算紧:摘录先被丢,线的行留着(原话回到行里)', inject.injectStats.last.threads.excerpts.length === 0 && v.includes(litLineFull) && !after(v, litLineFull).startsWith(promptsMod.EXCERPT_LABEL));
+    S({ injectBudgetRatio: 0.25 });
+    // 来源楼层不存在:不附、不报错
+    threadsMod.setThreadLit(ctx, `${c0.id}:13`, false);
+    d.capsules.splice(3, 0, { id: 'gone', fromId: 'nope1', toId: 'nope2', rangeHash: 'x', title: '', text: '', tokens: 0, folded: true, ts: 1, points: [{ id: 'gone:0', k: '心愿', t: '想要一只玩偶', key: '玩偶', q: '想要一只玩偶', at: 'nope2' }] });
+    threadsMod.setThreadLit(ctx, 'gone:0', true);
+    let err = null;
+    try { v = inject.refreshInject(ctx); } catch (e) { err = e; }
+    const goneLine = '[心愿] 想要一只玩偶｜原话:「想要一只玩偶」｜用户打算近期回收';
+    check('T83.16 来源楼层不存在:线照写,不附摘录,不报错', !err && v.includes(goneLine) && !after(v, goneLine).startsWith(promptsMod.EXCERPT_LABEL) && threadsMod.threadFloor(ctx, memMod.openThreads(d).find(t => t.id === 'gone:0')) === 0, String(err));
+    d.capsules.splice(3, 1);
+    // 未折叠札记里的线不写行
+    const c5 = d.capsules.find(c => !c.folded);
+    c5.points = [{ id: `${c5.id}:0`, k: '心愿', t: '想去车站看看', key: '车站', at: c5.toId }];
+    v = inject.refreshInject(ctx);
+    check('T83.17 来源札记还没折叠的线不写行(正文在近期记录里)', !v.includes('[心愿] 想去车站看看') && memMod.openThreads(d).some(t => t.id === `${c5.id}:0`));
+    // 语言
+    S({ recordLang: 'ja' }); v = inject.refreshInject(ctx);
+    check('T83.18 日语注入:伏線と約束、回収済み、原文どおり', v.includes('## 伏線と約束') && (v.includes('[約束] 一起去灯塔｜ユーザーが近いうちに回収するつもり') || v.includes('[約束] 一起去灯塔｜原文どおり:「等雨停了,我们一起去灯塔。」｜ユーザーが近いうちに回収するつもり')) && v.includes('原文どおり') && v.includes('[約束·回収済み] 借伞的约定') && !v.includes('伏笔与约定'), v.split('## 伏線と約束')[1]?.slice(0, 300));
+    S({ recordLang: 'en' }); v = inject.refreshInject(ctx);
+    check('T83.19 英语注入:Open Threads and Promises', v.includes('## Open Threads and Promises') && v.includes('[Promise, resolved] 借伞的约定') && v.includes(' | The user plans to resolve this soon') && v.includes('## Unresolved Matters'), v.split('## Open Threads and Promises')[1]?.slice(0, 300));
+    S({ recordLang: 'zh' });
+    chat[lastUser].mes = keepUser;
+    void c1;
+});
+
+T('T84 点亮、手动标为已收、恢复;点亮随线收好/删除自动熄灭', async () => {
+    const { d, c0, c2 } = await threadWorld();
+    const ctx = ctxNow();
+    const A = c0.points[0].id, B = `${c0.id}:10`, BORROW = c2.points[0].id;
+    threadsMod.setThreadLit(ctx, A, true); threadsMod.setThreadLit(ctx, B, true);
+    check('T84.1 点亮存在 data.threadLit', JSON.stringify(d.threadLit) === JSON.stringify([A, B]) && memMod.litIds(d).join() === [A, B].join() && memMod.openThreads(d).find(t => t.id === A).lit);
+    const saves0 = counters.saves;
+    check('T84.2 手动标为已收:结果「手动标为已收」、没有楼号、点亮熄灭', threadsMod.closeThread(ctx, A) === true && d.memory.retired[A] === '手动标为已收' && d.memory.threadEnd[A].at === null && !memMod.litIds(d).includes(A) && !(d.threadLit || []).includes(A));
+    await new Promise(r => setTimeout(r, 0));
+    check('T84.3 动作后排了保存', counters.saves > saves0);
+    const cl = memMod.closedThreads(d).find(t => t.id === A);
+    check('T84.4 收好的线:结果、无楼号', cl && cl.result === '手动标为已收' && cl.end.at === null);
+    let v = inject.refreshInject(ctx);
+    chat[chat.length - 1].mes += '灯塔';
+    v = inject.refreshInject(ctx);
+    check('T84.5 手动标为已收的线:行里没有楼号,也不把操作说明当结果写', /\[约定·已收\] 一起去灯塔(\n|$)/.test(v) && !v.includes('手动标为已收'), v.split('## 伏笔与约定')[1]?.slice(0, 400));
+    check('T84.6 恢复:回到没收、清掉 threadEnd、不重新点亮', threadsMod.reopenThread(ctx, A) === true && d.memory.retired[A] === undefined && !d.memory.threadEnd?.[A] && memMod.openThreads(d).some(t => t.id === A && !t.lit));
+    eq('T84.7 恢复一条没收的线返回 false', threadsMod.reopenThread(ctx, A), false);
+    // 旧的撤下/恢复(锚点那支笔)也作用于线
+    fold.retireAnchor(ctx, B, '手动撤下');
+    check('T84.8 用锚点的撤下撤一条点亮的线:点亮熄灭', !memMod.litIds(d).includes(B) && !(d.threadLit || []).includes(B));
+    d.memory.threadEnd = { ...(d.memory.threadEnd || {}), [B]: { at: 3, t: 'x', ts: 1 } };
+    fold.restoreAnchor(ctx, B);
+    check('T84.9 用锚点的恢复恢复线:清掉 threadEnd', !d.memory.threadEnd[B] && memMod.openThreads(d).some(t => t.id === B));
+    // id 不存在了:自动清掉,不占名额
+    d.threadLit = ['不存在:1', '不存在:2', '不存在:3'];
+    eq('T84.10 id 已不存在的点亮自动清掉、不占名额', threadsMod.setThreadLit(ctx, A, true), true);
+    check('T84.11 清理后只剩真的那条', JSON.stringify(d.threadLit) === JSON.stringify([A]));
+    eq('T84.12 收好的线不能点亮', threadsMod.setThreadLit(ctx, BORROW, true) === true && threadsMod.closeThread(ctx, BORROW) && threadsMod.setThreadLit(ctx, BORROW, true), false);
+    // 点亮不随楼层熄灭:收发消息后还在
+    await speak(30);
+    check('T84.13 收发消息后点亮还在', memMod.litIds(data()).includes(A));
+    // 札记被删(楼层被删)→ 线没了,点亮自动熄灭
+    const capOf = data().capsules.find(c => !c.folded);
+    data().threadLit = [A, `${capOf.id}:0`];
+    capOf.points = [{ id: `${capOf.id}:0`, k: '心愿', t: '想去车站', key: '车站', at: capOf.toId }];
+    const r = idxOfCap(capOf);
+    chat.splice(r.fi, r.ti - r.fi + 1);
+    await eventSource.emit(eventTypes.MESSAGE_DELETED, chat.length);
+    await api.whenIdle();
+    check('T84.14 来源札记被删:点亮自动清掉', !data().capsules.includes(capOf) && JSON.stringify(data().threadLit) === JSON.stringify([A]), JSON.stringify(data().threadLit));
+    check('T84.15 没有长期记忆时不能手动标为已收', (() => { const dd = data(); const keep = dd.memory; dd.memory = null; const ok = threadsMod.closeThread(ctx, A); dd.memory = keep; return ok === false; })());
+    eq('T84.16 pendingAskCount', threadsMod.pendingAskCount(data()), 0);
+});
+
+T('T85 旧数据:没有任何新字段、已有被撤下的伏笔约定,照常读', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    fx.pointsFn = () => [{ k: '伏笔', t: `伏笔${++fx.seq}`, key: `词${fx.seq}` }, { k: '约定', t: `约定${fx.seq}`, key: '' }];
+    await loadHistory(10); await backfillAll();
+    await recorder.foldNowExclusive(ctxNow());
+    fx.pointsFn = null;
+    const d = data();
+    const f0 = d.capsules.find(c => c.folded);
+    // 模拟 v0.7.3 的存档:没有 threadAsk/threadMarks/threadNo/threadEnd/threadLit,点上没有 q;一条伏笔、一条约定已被旧版撤下
+    for (const k of ['threadAsk', 'threadMarks', 'threadNo', 'threadEnd']) delete d.memory[k];
+    delete d.threadLit;
+    d.memory.retired = { [f0.points[0].id]: '已揭晓', [f0.points[1].id]: '已兑现' };
+    const old = JSON.parse(JSON.stringify(d));
+    chatMetadata.mnemosyne = old;
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'chat-' + Math.random()); await api.whenIdle();
+    let err = null, v = '';
+    try { v = inject.refreshInject(ctxNow()); } catch (e) { err = e; }
+    const dd = data();
+    check('T85.1 读得进来、注入不报错、版本号不变', !err && dd.v === 2 && v.includes('## 伏笔与约定'), String(err));
+    const closed = memMod.closedThreads(dd);
+    check('T85.2 旧版撤下的伏笔、约定算收好的线,没有楼号,结果照旧', closed.length === 2 && closed.every(t => t.end === null && t.result) && closed.some(t => t.result === '已揭晓'), JSON.stringify(closed.map(t => [t.id, t.result])));
+    check('T85.3 没收的线、点亮、待确认都当空', memMod.openThreads(dd).length === dd.capsules.length * 2 - 2 && memMod.litIds(dd).length === 0 && memMod.openThreads(dd).every(t => !t.ask && !t.marks.length && !t.lit && t.q === ''));
+    check('T85.4 恢复旧版撤下的约定也能用', threadsMod.reopenThread(ctxNow(), f0.points[1].id) === true && memMod.openThreads(data()).some(t => t.id === f0.points[1].id));
+    check('T85.5 旧存档上做线的动作:字段按需建立', threadsMod.setThreadLit(ctxNow(), f0.points[1].id, true) === true && threadsMod.closeThread(ctxNow(), f0.points[1].id) === true && data().memory.threadEnd[f0.points[1].id].t === '手动标为已收');
+    const fixedJson = llmMod.parseLenientJson('{"capsules":[{"rounds":,"title":"甲","text":"乙在车站等车"}],"conflicts":[]}');
+    check('T85.6 模型漏掉字段的值("rounds":,)时补成 null 再解析,规范化按条数对应轮号', fixedJson?.capsules?.[0]?.rounds === null && recorder.normalizeCapsules(fixedJson, 1, 5)[0]?.a === 1, JSON.stringify(fixedJson));
+    check('T85.7 正常的 JSON 不受补值影响(字符串里的冒号逗号原样)', llmMod.parseLenientJson('{"t":"他说\\"好\\":,然后走了"}')?.t === '他说"好":,然后走了');
+    // 从某一楼起往后全删:收在已不存在的楼的线退回「还没收的」,指向那些楼的待确认、记号一并清掉
+    const pd = { capsules: [{ id: 'cz', folded: true, fromId: 'a', toId: 'b', points: [{ id: 'cz:0', k: '约定', t: '还伞', key: '伞', at: 'b' }, { id: 'cz:1', k: '伏笔', t: '灯塔的信', key: '信', at: 'b' }] }],
+        memory: { sections: {}, retired: { 'cz:0': '伞还回去了' }, threadEnd: { 'cz:0': { at: 9, t: '伞还回去了', ts: 1 } }, threadAsk: { 'cz:1': { at: 8, t: '信拆开了' } }, threadMarks: { 'cz:1': [{ at: 4, t: '提到信' }, { at: 9, t: '又提到' }] } } };
+    check('T85.8 楼数够时不动', memMod.pruneThreadState(pd, pd.memory, 9) === false && memMod.closedThreads(pd).length === 1);
+    check('T85.9 删到只剩 6 楼:收在 #9 的线回到没收,#8 的待确认和 #9 的记号清掉,#4 的记号留着', memMod.pruneThreadState(pd, pd.memory, 6) === true && memMod.closedThreads(pd).length === 0 && memMod.openThreads(pd).length === 2
+        && !pd.memory.threadAsk['cz:1'] && JSON.stringify(pd.memory.threadMarks['cz:1']) === JSON.stringify([{ at: 4, t: '提到信' }]), JSON.stringify(pd.memory));
+});
+
+T('T86 伏笔页:页签与小圆点、排序、久未提起与注入一致、点亮与上限、连上/还没收、展开区、标为已收、收好的小卡、恢复、空状态', async () => {
+    const { d, c0, c2 } = await threadWorld();
+    const ctx = ctxNow();
+    const L = c0.points[0].id, BORROW = c2.points[0].id;
+    inject.refreshInject(ctx);
+    const st = inject.injectStats.last.threads;
+    api.panel.open('threads'); api.panel.renderNow();
+    const tabs = [...sroot().querySelectorAll('.mn-tab')].map(t => t.dataset.page).join();
+    eq('T86.1 第五个页签「伏笔」在札记和长期记忆之间', tabs, 'home,capsules,threads,memory,settings');
+    check('T86.2 页签图标是 svg,标签「伏笔」,当前页', !!sroot().querySelector('.mn-tab[data-page="threads"] .mn-tab-ico svg') && sroot().querySelector('.mn-tab[data-page="threads"] .mn-tab-label').textContent === '伏笔' && sroot().querySelector('.mn-tab.active')?.dataset.page === 'threads');
+    eq('T86.3 页头副标题', sroot().querySelector('.mn-page-head .mn-page-sub')?.textContent, '还没收的 22 条 · 收好的 0 条');
+    check('T86.4 两个切换按钮,默认「还没收的」', [...sroot().querySelectorAll('.mn-th-seg .mn-btn')].map(b => b.textContent).join('|') === '还没收的 · 22|收好的 · 0' && sroot().querySelector('.mn-th-seg .cur')?.dataset.view === 'open');
+    const rowIds = () => [...sroot().querySelectorAll('.mn-th-list > .mn-th-row')].map(r => r.dataset.thread);
+    const idleBtn = () => sroot().querySelector('[data-action="th-idle"]');
+    check('T86.5 久未提起的分组和注入一致:常驻的 15 条在上面,其余 7 条收在底部一组', rowIds().length === 15 && rowIds().every(id => st.open.includes(id)) && idleBtn()?.querySelector('.mn-agroup-n')?.textContent === '7 条' && st.idle === 7, JSON.stringify(rowIds()));
+    await clickBtn('[data-action="th-idle"]');
+    check('T86.6 点开久未提起:另外 7 条出现在组里', sroot().querySelectorAll('.mn-th-idle-list .mn-th-row').length === 7 && idleBtn().getAttribute('aria-expanded') === 'true');
+    await clickBtn('[data-action="th-idle"]');
+    eq('T86.6b splitIdleThreads:不超过 15 条时全部常驻', threadsMod.splitIdleThreads([1, 2, 3], () => 0).idle.length, 0);
+    // 每条的样子
+    const row = (id) => sroot().querySelector(`.mn-th-row[data-thread="${id}"]`);
+    const bRow = row(BORROW);
+    const bFi = idxOfCap(c2).ti;
+    check('T86.7 一行:空心星、短条、类别标签、埋于 #楼号(可点)、右侧点亮按钮', !!bRow && bRow.querySelector('.mn-th-star') && !bRow.querySelector('.mn-th-star').classList.contains('lit') && bRow.querySelector('.mn-th-text').textContent === '借伞的约定'
+        && bRow.querySelector('.mn-th-meta .mn-tag').textContent === '约定' && bRow.querySelector('.mn-th-meta .mn-floor')?.dataset.floor === String(bFi) && bRow.querySelector('.mn-th-meta .mn-floor').textContent === `#${bFi + 1}`
+        && bRow.querySelector('[data-action="th-light"]')?.textContent === '点亮', bRow?.outerHTML.slice(0, 400));
+    // 点亮
+    await clickBtn(`[data-action="th-light"][data-id="${BORROW}"]`);
+    check('T86.8 点亮:存进 data.threadLit,按钮变「已点亮」,星变实心,行里写「下一轮带上原文」,排到最前', memMod.litIds(data()).includes(BORROW) && row(BORROW).querySelector('.mn-th-light.on')?.textContent === '已点亮'
+        && row(BORROW).querySelector('.mn-th-star.lit') && row(BORROW).textContent.includes('下一轮带上原文') && rowIds()[0] === BORROW, JSON.stringify(rowIds().slice(0, 3)));
+    check('T86.8b 点亮的状态不在面板 ui 里另存:就是核心的 threadLit', JSON.stringify(data().threadLit) === JSON.stringify([BORROW]));
+    const [R0, R1, R2, R3] = rowIds().filter(id => id !== BORROW);
+    await clickBtn(`[data-action="th-light"][data-id="${R0}"]`);
+    await clickBtn(`[data-action="th-light"][data-id="${R1}"]`);
+    await clickBtn(`[data-action="th-light"][data-id="${R2}"]`);
+    check('T86.9 第四条:提示「最多同时点亮 3 条」,没点亮', sroot().querySelector('.mn-toast').textContent === '最多同时点亮 3 条' && memMod.litIds(data()).length === 3 && !memMod.litIds(data()).includes(R2));
+    await clickBtn(`[data-action="th-light"][data-id="${R1}"]`);
+    check('T86.10 再点一次熄灭', !memMod.litIds(data()).includes(R1) && memMod.litIds(data()).length === 2);
+    // 待确认
+    d.memory.threadAsk = { [R3]: { at: 9, t: '在旅店揭晓' } };
+    api.panel.renderNow();
+    const askRow = row(R3);
+    check('T86.11 有待确认的排在最前(点亮的之前),显示「第 N 楼好像收了这一条」+ 连上/还没收,楼号可点,右边不放点亮按钮', rowIds()[0] === R3 && [rowIds()[1], rowIds()[2]].sort().join() === [BORROW, R0].sort().join()
+        && askRow.querySelector('.mn-th-ask').textContent.includes('第 9 楼好像收了这一条:在旅店揭晓') && askRow.querySelector('.mn-th-ask .mn-floor')?.dataset.floor === '8'
+        && askRow.querySelector('[data-action="th-confirm"]')?.textContent === '连上' && askRow.querySelector('[data-action="th-deny"]')?.textContent === '还没收' && !askRow.querySelector('[data-action="th-light"]'), askRow?.outerHTML.slice(0, 500));
+    const tabT = () => sroot().querySelector('.mn-tab[data-page="threads"]');
+    check('T86.12 有待确认时伏笔页签带 ask(小圆点变空心圈),和当前页的 active 是两个 class', tabT().classList.contains('ask') && tabT().classList.contains('active'));
+    api.panel.open('home'); api.panel.renderNow();
+    check('T86.12b 在别的页:伏笔页签只有 ask,没有 active;别的页签没有 ask', tabT().classList.contains('ask') && !tabT().classList.contains('active') && sroot().querySelectorAll('.mn-tab.ask').length === 1);
+    api.panel.open('threads'); api.panel.renderNow();
+    await clickBtn(`[data-action="th-deny"][data-id="${R3}"]`);
+    check('T86.13 还没收:待确认清掉、记下被否掉的楼、线还在、小圆点熄灭', !data().memory.threadAsk[R3] && data().memory.threadNo[R3] === 9 && !!row(R3) && !tabT().classList.contains('ask'));
+    d.memory.threadAsk = { [BORROW]: { at: 6, t: '伞还回去了' } };
+    api.panel.renderNow();
+    await clickBtn(`[data-action="th-confirm"][data-id="${BORROW}"]`);
+    check('T86.14 连上:撤下、记下楼号、点亮熄灭、从还没收的里消失、计数更新', data().memory.retired[BORROW] === '伞还回去了' && data().memory.threadEnd[BORROW].at === 6 && !memMod.litIds(data()).includes(BORROW) && !row(BORROW)
+        && sroot().querySelector('.mn-page-head .mn-page-sub').textContent === '还没收的 21 条 · 收好的 1 条');
+    // 展开区(这条在久未提起里:先把组打开)
+    const lFi = idxOfCap(c0);
+    await clickBtn('[data-action="th-idle"]');
+    await clickBtn(`[data-action="th-toggle"][data-id="${L}"]`);
+    const det = row(L).querySelector('.mn-th-detail');
+    const qs = det ? [...det.querySelectorAll('.mn-th-quote')] : [];
+    check('T86.15 点正文展开:从来源楼层现摘的原文摘录(标出楼层,原话标亮、不另列一块)+ 钉到事实 / 标为已收 / 不是伏笔', qs.length === 1 && qs[0].querySelector('mark')?.textContent === '等雨停了,我们一起去灯塔。' && det.querySelector('[data-action="th-drop"]')?.textContent === '不是伏笔'
+        && qs[0].querySelector('small').textContent === `第 ${lFi.fi + 1}–${lFi.ti + 1} 楼原文` && det.querySelector('[data-action="th-pin"]')?.textContent === '钉到事实' && det.querySelector('[data-action="th-close"]')?.textContent === '标为已收', det?.outerHTML.slice(0, 600));
+    d.memory.threadMarks = { [L]: [{ at: 4, t: '甲又提起灯塔' }] };
+    api.panel.renderNow();
+    const mk = row(L).querySelector('.mn-th-marks');
+    check('T86.16 记号只在展开区里列「中途提到」,楼号可点;行上不显示', !!mk && mk.textContent.includes('中途提到') && mk.textContent.includes('甲又提起灯塔') && mk.querySelector('.mn-floor')?.dataset.floor === '3' && !row(L).querySelector('.mn-th-meta').textContent.includes('甲又提起'));
+    check('T86.17 展开状态只在面板内存里,不写进聊天数据', !JSON.stringify(data()).includes('thOpen') && data().threadLit?.length === 1);
+    await clickBtn(`[data-action="th-toggle"][data-id="${L}"]`);
+    check('T86.18 再点收起', !row(L).querySelector('.mn-th-detail'));
+    // 钉到事实
+    await clickBtn(`[data-action="th-toggle"][data-id="${L}"]`);
+    await clickBtn(`[data-action="th-pin"][data-id="${L}"]`);
+    check('T86.19 钉到事实:跳到长期记忆页、事实编辑框里多了这一条、不直接保存', sroot().querySelector('.mn-tab.active')?.dataset.page === 'memory' && sroot().querySelector('textarea[data-edit="facts"]')?.value.endsWith('一起去灯塔') && !memMod.factsOf(data()).includes('一起去灯塔'));
+    await clickBtn('[data-action="cancel-facts"]');
+    api.panel.open('threads'); api.panel.renderNow();
+    // 标为已收
+    await clickBtn(`[data-action="th-close"][data-id="${L}"]`);
+    check('T86.20 标为已收:结果「手动标为已收」、没有楼号', data().memory.retired[L] === '手动标为已收' && data().memory.threadEnd[L].at === null && !row(L));
+    // 收好的
+    await clickBtn('[data-action="th-view"][data-view="done"]');
+    const chains = () => [...sroot().querySelectorAll('.mn-th-chain')];
+    check('T86.21 收好的:按收的先后从新到旧,一条一张小卡', chains().map(x => x.dataset.thread).join() === [L, BORROW].join(), chains().map(x => x.dataset.thread).join());
+    const lc = chains()[0], bc = chains()[1];
+    const nodes = (el) => [...el.querySelectorAll('.mn-th-node')].map(n => `${n.querySelector('b').textContent}|${n.querySelector('.mn-floor')?.textContent || ''}|${n.classList.contains('mid') ? 'mid' : ''}`).join(' ');
+    check('T86.22 卡片:标题是短条,埋 → 提 → 收;埋后面用原话;提是记号;手动标的「收」没有楼号、不显示操作说明', lc.querySelector('.mn-th-title-t').textContent === '一起去灯塔' && lc.querySelector('.mn-th-title .mn-tag').textContent === '约定'
+        && nodes(lc) === `埋|#${lFi.ti + 1}| 提|#4|mid 收||` && lc.querySelector('.mn-th-node').textContent.includes('等雨停了,我们一起去灯塔。') && lc.querySelectorAll('.mn-th-node')[2].textContent.includes('(没有记下经过)') && !lc.textContent.includes('手动标为已收'), nodes(lc));
+    check('T86.23 连上的那张:收在 #6,没有原话时「埋」只写楼号(标题就是那一句,不重复)', nodes(bc) === `埋|#${bFi + 1}| 收|#6|` && !bc.querySelectorAll('.mn-th-node')[0].textContent.includes('借伞的约定') && bc.querySelector('.mn-th-title-t').textContent.includes('借伞的约定') && bc.querySelectorAll('.mn-th-node')[1].textContent.includes('伞还回去了')
+        && bc.querySelectorAll('.mn-th-node .mn-floor')[1].dataset.floor === '5');
+    check('T86.24 每张卡右上一个「恢复」', chains().every(x => x.querySelector('.mn-th-title [data-action="th-reopen"]')?.textContent === '恢复'));
+    await clickBtn(`[data-action="th-reopen"][data-id="${BORROW}"]`);
+    check('T86.25 恢复:回到还没收的、threadEnd 清掉', !data().memory.retired[BORROW] && !data().memory.threadEnd?.[BORROW] && chains().length === 1 && memMod.openThreads(data()).some(t => t.id === BORROW));
+    // 收好的超过 20 条:再显示
+    for (const t of memMod.openThreads(data())) threadsMod.closeThread(ctx, t.id);
+    api.panel.renderNow();
+    const total = memMod.closedThreads(data()).length;
+    check('T86.26 收好的先显示 20 条,再用「再显示 N 条」', chains().length === 20 && sroot().querySelector('[data-action="th-more"]')?.textContent === `再显示 ${total - 20} 条(还剩 ${total - 20})`, `${chains().length}/${total}`);
+    await clickBtn('[data-action="th-more"]');
+    eq('T86.27 点了全部显示', chains().length, total);
+    await clickBtn('[data-action="th-view"][data-view="open"]');
+    check('T86.28 还没收的一条都没有:显示说明', sroot().querySelector('.mn-th-empty')?.textContent.includes('伏笔、约定,还有角色自己许下的心愿') && !sroot().querySelector('.mn-th-row'));
+    // 没有长期记忆:手动标为已收提示
+    for (const t of memMod.closedThreads(data()).slice(0, 2)) threadsMod.reopenThread(ctx, t.id);
+    const keep = data().memory; data().memory = null;
+    api.panel.renderNow();
+    const anyId = memMod.openThreads(data())[0].id;
+    await clickBtn(`[data-action="th-toggle"][data-id="${anyId}"]`);
+    await clickBtn(`[data-action="th-close"][data-id="${anyId}"]`);
+    check('T86.29 还没有长期记忆时「标为已收」:提示折叠过一次之后才能手动标记,线还在', sroot().querySelector('.mn-toast').textContent === '折叠过一次之后才能手动标记' && memMod.openThreads(data()).some(t => t.id === anyId));
+    data().memory = keep;
+    api.panel.close();
+});
+
+T('T86b 伏笔页:未折叠札记里的线照常显示、不算久未提起;空聊天的说明;收好的为空', async () => {
+    const { d } = await threadWorld();
+    const c5 = d.capsules.find(c => !c.folded);
+    c5.points = [{ id: `${c5.id}:0`, k: '心愿', t: '想去车站看看', key: '车站', at: c5.toId }];
+    api.panel.open('threads'); api.panel.renderNow();
+    const r = sroot().querySelector(`.mn-th-list > .mn-th-row[data-thread="${c5.id}:0"]`);
+    check('T86b.1 未折叠札记里的线在上面一组(不进久未提起),类别「心愿」', !!r && r.querySelector('.mn-tag').textContent === '心愿' && sroot().querySelector('[data-action="th-idle"] .mn-agroup-n').textContent === '7 条');
+    await clickBtn('[data-action="th-view"][data-view="done"]');
+    check('T86b.2 收好的一条都没有:说明一句', sroot().querySelector('.mn-th-empty')?.textContent.startsWith('还没有收好的线'));
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    await loadHistory(4);
+    api.panel.open('threads'); api.panel.renderNow();
+    await clickBtn('[data-action="th-view"][data-view="open"]');
+    check('T86b.3 新聊天:副标题 0 条,显示这页是做什么的说明', sroot().querySelector('.mn-page-head .mn-page-sub').textContent === '还没收的 0 条 · 收好的 0 条' && sroot().querySelector('.mn-th-empty')?.textContent.includes('札记的必留点'));
+    check('T86b.4 设置页 maxPoints 说明改过', (api.panel.open('settings'), api.panel.renderNow(), sroot().querySelector('[data-set="maxPoints"]').closest('.mn-field').querySelector('.mn-hint').textContent === '台词、物品、数字、称呼、推测;伏笔、约定、心愿另算;0 = 都不收'));
+    api.panel.close();
+});
+
+T('T87 长期记忆页:快跳标签、每节各自的笔与互斥、保存走原有解析、人物上下排与久未出场、锚点块不含三类', async () => {
+    const { c0, c1 } = await threadWorld();
+    const ctx = ctxNow();
+    await recorder.foldNowExclusive(ctx); // 先折叠一次:前情有两篇
+    const d = data();
+    // 人物:甲在场(当前状态里),乙普通,丙来由很久以前,丁没有楼号
+    while (chat.length < 140) { pushFloor(chat.length % 2 === 0, chat.length, '路上无事。'); }
+    d.memory.sections.people = '### 乙 / Yi\n倾向:谨慎\n当前:在车站等车\n来由:#120 一起上路\n\n### 甲 / Jia\n倾向:话少\n当前:守着灯塔\n来由:#3 开口同行\n特征:左眼失明\n称呼:叫乙「小乙」\n\n### 丙\n倾向:健谈\n当前:回了老家\n来由:#2–5 在旅店相识\n\n### 丁\n倾向:沉默\n当前:不知去向\n来由:旅店的旧识';
+    d.memory.sections.now = '地点:灯塔\n在场:甲';
+    d.memory.sections.timeline = '#1 到站\n#2–3 同行';
+    d.memory.sections.open = '那把伞还没还';
+    d.memory.threadAsk = { [`${c0.id}:10`]: { at: 5, t: '揭晓' } };
+    memMod.rebuildText(d);
+    api.panel.open('memory'); api.panel.renderNow();
+    const jump = sroot().querySelector('.mn-jump');
+    eq('T87.1 快跳标签:事实、前情、人物、现状、时间线、未结、锚点', [...jump.querySelectorAll('button')].map(b => b.textContent).join(), '事实,前情,人物,现状,时间线,未结,锚点');
+    eq('T87.2 快跳标签吸在滚动区顶上', getComputedStyle(jump).position, 'sticky');
+    check('T87.3 页头没有总的笔,没有整页的大文本框', !sroot().querySelector('[data-action="edit-mem"]') && !sroot().querySelector('textarea[data-edit="mem"]'));
+    const pens = () => [...sroot().querySelectorAll('.mn-sec-h .mn-sec-pen')].map(b => b.dataset.action + ':' + (b.dataset.key || ''));
+    eq('T87.4 事实和五节各一支笔', pens().join(), 'edit-facts:,edit-sec:prelude,edit-sec:people,edit-sec:now,edit-sec:timeline,edit-sec:open');
+    // 跳
+    const main = sroot().querySelector('.mn-main');
+    main.scrollTop = 0;
+    await clickBtn('[data-action="mem-jump"][data-key="anchors"]');
+    const anc = sroot().querySelector('[data-block="anchors"]');
+    const gap = anc.getBoundingClientRect().top - jump.getBoundingClientRect().bottom;
+    check('T87.5 点「锚点」滚到锚点块,标题不被快跳栏压住', main.scrollTop > 0 && gap >= 0 && gap < 30 && Math.abs(jump.getBoundingClientRect().top - main.getBoundingClientRect().top) < 2, `gap=${gap} top=${main.scrollTop}`);
+    // 编辑时间线
+    const before = JSON.parse(JSON.stringify(data().memory));
+    await clickBtn('[data-action="edit-sec"][data-key="timeline"]');
+    const ta = () => sroot().querySelectorAll('textarea[data-edit="sec"]');
+    check('T87.6 点时间线的笔:只有这一节变成文本框(原文),其余照常显示;所有笔都收起', ta().length === 1 && ta()[0].dataset.key === 'timeline' && ta()[0].value === '#1 到站\n#2–3 同行' && pens().length === 0
+        && !!sroot().querySelector('[data-sec="people"] .mn-pp') && !!sroot().querySelector('[data-sec="timeline"] [data-action="save-sec"]') && !sroot().querySelector('[data-sec="prelude"] textarea'));
+    check('T87.7 时间线、未结这两节没有格式提示;不再有「保持五个标题不变」', !sroot().querySelector('[data-sec="timeline"] .mn-hint') && !sroot().querySelector('.mn-main').textContent.includes('五个'));
+    ta()[0].value = '#1 到站\n#2–3 同行\n#4 看见灯塔';
+    ta()[0].dispatchEvent(new Event('input', { bubbles: true }));
+    api.panel.renderNow();
+    eq('T87.8 重绘时正在改的文字不丢', ta()[0].value, '#1 到站\n#2–3 同行\n#4 看见灯塔');
+    await clickBtn('[data-action="save-sec"]');
+    let m = data().memory;
+    check('T87.9 保存:只这一节变了,其余各节、前情篇章、撤下记录、线的状态原样;全文重算', m.sections.timeline === '#1 到站\n#2–3 同行\n#4 看见灯塔' && m.sections.people === before.sections.people && m.sections.now === before.sections.now && m.sections.open === before.sections.open && m.sections.prelude === before.sections.prelude
+        && JSON.stringify(m.retired) === JSON.stringify(before.retired) && m.threadAsk[`${c0.id}:10`]?.at === 5 && m.text.includes('#4 看见灯塔') && m.ts >= before.ts && !ta().length && pens().length === 6, JSON.stringify(m.sections));
+    // 前情按篇章:保留 ### #楼号
+    await clickBtn('[data-action="edit-sec"][data-key="prelude"]');
+    const pv = ta()[0].value;
+    check('T87.10 前情的编辑框按篇章带「### #楼号」,下面有提示', /^### #\d+–\d+$/m.test(pv) && sroot().querySelector('[data-sec="prelude"] .mn-hint').textContent.includes('### #楼号'), pv.slice(0, 120));
+    const chBefore = data().memory.chapters.map(c => c.id).join();
+    ta()[0].value = pv.replace(/(### #\d+–\d+\n)/, '$1改过的前情。');
+    await clickBtn('[data-action="save-sec"]');
+    m = data().memory;
+    check('T87.11 前情保存走原有的篇章解析:篇章 id 不变、正文更新', m.chapters.map(c => c.id).join() === chBefore && m.sections.prelude.includes('改过的前情'), JSON.stringify(m.chapters.map(c => c.text.slice(0, 10))));
+    // 人物格式提示
+    await clickBtn('[data-action="edit-sec"][data-key="people"]');
+    check('T87.12 人物块保留格式提示', sroot().querySelector('[data-sec="people"] .mn-hint').textContent.includes('### 名字'));
+    // 互斥:编辑中钉到事实 → 这一节退出编辑
+    {
+        const th = memMod.openThreads(data()).at(-1); // 常驻的一条(不在久未提起的组里)
+        api.panel.open('threads'); api.panel.renderNow();
+        await clickBtn(`[data-action="th-toggle"][data-id="${th.id}"]`);
+        await clickBtn(`[data-action="th-pin"][data-id="${th.id}"]`);
+        check('T87.13 和「不会变的事实」的编辑互斥:钉过来时这一节退出编辑', !!sroot().querySelector('textarea[data-edit="facts"]') && !ta().length && pens().length === 0);
+        await clickBtn('[data-action="cancel-facts"]');
+    }
+    await clickBtn('[data-action="edit-facts"]');
+    check('T87.14 编辑事实时各节的笔都收起', pens().length === 0 && !!sroot().querySelector('textarea[data-edit="facts"]'));
+    await clickBtn('[data-action="cancel-facts"]');
+    await clickBtn('[data-action="edit-sec"][data-key="open"]');
+    await clickBtn('[data-action="cancel-edit"]');
+    check('T87.15 取消:回到显示,数据不变', !ta().length && data().memory.sections.open === '那把伞还没还');
+    // 人物
+    const pp = () => [...sroot().querySelectorAll('[data-sec="people"] .mn-pp')];
+    const topNames = () => pp().filter(x => !x.closest('.mn-pp-idle-list')).map(x => x.querySelector('.mn-pp-name').firstChild.textContent);
+    eq('T87.16 人物:在场的排前面,其余保持原顺序;久未出场的不在上面;没有楼号的留在上面', topNames().join(), '甲 / Jia,乙 / Yi,丁');
+    eq('T87.17 节标题下的小字', sroot().querySelector('[data-sec="people"] .mn-sec-sub')?.textContent, '4 人 · 在场 1 人');
+    const jia = pp()[0];
+    check('T87.18 默认一行:名字 + 在场标签 + 截断的「当前」;没有展开的五行', jia.querySelector('.mn-pp-name .mn-tag')?.textContent === '在场' && jia.querySelector('.mn-pp-now')?.textContent === '当前:守着灯塔' && !jia.querySelector('.mn-pp-rows') && !pp()[1].querySelector('.mn-tag'));
+    const idleB = sroot().querySelector('[data-action="toggle-idle-people"]');
+    check('T87.19 久未出场的收在底部一组', idleB?.querySelector('.mn-agroup-n')?.textContent === '1 人' && idleB.querySelector('.mn-tag').textContent === '久未出场' && !sroot().querySelector('.mn-pp-idle-list'));
+    await clickBtn('[data-action="toggle-idle-people"]');
+    check('T87.20 点开久未出场:丙出现', sroot().querySelector('.mn-pp-idle-list .mn-pp-name')?.textContent === '丙');
+    await clickBtn('[data-action="toggle-person"][data-key="甲 / Jia"]');
+    await clickBtn('[data-action="toggle-person"][data-key="乙 / Yi"]');
+    const labels = (el) => [...el.querySelectorAll('.mn-pp-rows .mn-lead-label')].map(e => e.textContent).join();
+    check('T87.21 可以同时展开多个;展开后显示倾向、当前、来由、特征、称呼,来由楼号可点', labels(pp()[0]) === '倾向,当前,来由,特征,称呼' && labels(pp()[1]) === '倾向,当前,来由' && !pp()[0].querySelector('.mn-pp-now')
+        && pp()[0].querySelector('.mn-pp-rows .mn-floor')?.dataset.floor === '2' && !JSON.stringify(data()).includes('peopleOpen'));
+    // 解析不出人物块:整段原样
+    data().memory.sections.people = '一段没有格式的人物说明';
+    api.panel.renderNow();
+    check('T87.22 解析不出人物块时整段原样显示,没有小字', sroot().querySelector('[data-sec="people"] .mn-raw')?.textContent === '一段没有格式的人物说明' && !sroot().querySelector('[data-sec="people"] .mn-sec-sub'));
+    // 锚点块
+    const ab = sroot().querySelector('.mn-anchors');
+    const kinds = [...ab.querySelectorAll('.mn-agroup .mn-tag')].map(x => x.textContent);
+    const nOther = memMod.activeAnchors(data()).filter(a => !threadsMod.isThreadKind(a.k)).length;
+    check('T87.23 锚点块不显示伏笔、约定、心愿;小字改过', !kinds.some(k => threadsMod.THREAD_KINDS.includes(k)) && kinds.includes('推测') && ab.querySelector('.mn-sec-sub').textContent === `${nOther} 条生效 · 伏笔、约定、心愿在「伏笔」页`, kinds.join());
+    data().memory.retired = {};
+    threadsMod.closeThread(ctx, memMod.openThreads(data())[0].id);
+    fold.retireAnchor(ctx, `${c1.id}:0`, '手动撤下');
+    api.panel.renderNow();
+    if (sroot().querySelector('[data-action="toggle-retired"]')?.getAttribute('aria-expanded') !== 'true') await clickBtn('[data-action="toggle-retired"]');
+    const offKinds = [...sroot().querySelectorAll('.mn-anchor-off .mn-tag')].map(x => x.textContent);
+    check('T87.24 已撤下的列表里同样不列三类(收好的线在伏笔页)', offKinds.join() === '推测' && sroot().querySelector('[data-action="toggle-retired"]').textContent.includes('已撤下 1 条') && Object.keys(data().memory.retired).length === 2, offKinds.join());
+    api.panel.close();
 });
 
 async function runAll() {

@@ -13,12 +13,12 @@ import {
 import { getSettings } from './settings.js';
 import { endsCleanly, generateJson, generateText, llmOptsFrom } from './llm.js';
 import { cleanMessageText, ensureRegexEngine } from './purify.js';
-import { PROMPT_ANCHOR_TIDY, PROMPT_CHAPTER_MERGE, PROMPT_FOLD_MERGE, PROMPT_FOLD_POLISH, SECTION_KEYS, SECTION_TITLES } from './prompts.js';
+import { PROMPT_ANCHOR_TIDY, PROMPT_CHAPTER_MERGE, PROMPT_FOLD_MERGE, PROMPT_FOLD_POLISH, SECTION_KEYS, SECTION_TITLES, THREAD_QUOTE_LABEL, isThreadKind, threadCapOf } from './prompts.js';
 import { sanitizeOrigins } from './people.js';
 import { factsPromptBlock } from './facts.js';
 import {
-    activeAnchors, anchorsText, applyItems, asText, cloneMemory, composeMemory, dedupeAnchors, deriveAnchors, keysOf, parseSections,
-    ITEM_KIND, normalizePoints, pointId, protectedIds, rebuildText, sectionsFromText,
+    activeAnchors, applyItems, applyThreadReports, asText, cloneMemory, composeMemory, dedupeAnchors, deriveAnchors, dropThreadResolves, keysOf, parseSections,
+    ITEM_KIND, memoryTextOf, normalizePoints, openThreads, pointId, protectedIds, pruneThreadLit, pruneThreadState, rebuildText, sectionsFromText,
 } from './memory.js';
 import {
     chaptersEditText, chaptersFromEdit, chaptersOf, chaptersTokens, joinChapters, makeChapterId,
@@ -165,15 +165,33 @@ function provenance(ctx, a) {
     return body ? `(${body})` : '';
 }
 
-/** 给合并模型看的锚点行:[id] [类别] 内容;物品再带「来历」和「现状(#楼号)」,没有的部分不写;末尾括注出处。 */
+/** 给合并模型看的锚点行:[id] [类别] 内容;物品再带「来历」和「现状(#楼号)」,线再带「原话」,没有的部分不写;末尾括注出处。 */
 function anchorLineWithId(a, ctx) {
     let s = `[${a.id}] [${a.k}] ${a.t}`;
     if (a.k === ITEM_KIND) {
         if (a.d) s += `｜来历:${a.d}`;
         if (a.now?.t) s += `｜现状:${a.now.t}${a.now.at ? `(#${a.now.at})` : ''}`;
     }
+    const q = a.q ?? a.p?.q;
+    if (isThreadKind(a.k) && q) s += `${THREAD_QUOTE_LABEL}「${q}」`;
     return s + provenance(ctx, a);
 }
+
+/** 线(约定、伏笔、心愿)不走 resolved 撤下,给模型看的「锚点」列表里去掉它们,另列「没收的线」。 */
+const notThread = (a) => !isThreadKind(a.k);
+
+/** 模型报的楼号范围:札记们覆盖的 [第一楼, 最后一楼](1 起);解析不到返回 null。 */
+function floorSpan(ctx, caps) {
+    let lo = Infinity, hi = -1;
+    for (const c of caps) {
+        const { fi, ti } = resolveCapsule(ctx, c);
+        if (fi >= 0 && ti >= fi) { lo = Math.min(lo, fi + 1); hi = Math.max(hi, ti + 1); }
+    }
+    return hi < 0 ? null : { lo, hi };
+}
+
+/** 线埋下的楼号(1 起;来源札记的最后一楼):给 applyThreadReports 过滤「刚埋下就报成提」用。 */
+const threadSrcFloor = (ctx, threads) => { const m = new Map(threads.map(a => [a.id, resolveCapsule(ctx, a.cap).ti + 1])); return (id) => m.get(id) || 0; };
 
 /** 合并输出里的 resolved → { id: 结果 };只认上下文里出现过的 id。 */
 export function normalizeResolved(raw, validIds) {
@@ -208,7 +226,8 @@ const needsPoints = (c) => !(c.points?.length) && Array.isArray(c.clues) && c.cl
 
 /**
  * 合并输出里的 newPoints → Map(札记 → 规范化的新点)。只认待补的札记;
- * 台词必须原样出现在该札记的线索里,不在的丢掉;物品的来历 d 至少一半二字组要出现在线索里,否则只丢 d;每则札记不超过 maxPoints 条。
+ * 台词必须原样出现在该札记的线索里,不在的丢掉;物品的来历 d 至少一半二字组要出现在线索里,否则只丢 d;
+ * 每则札记的线(约定、伏笔、心愿)不超过 threadCapOf(maxPoints) 条,其余类别不超过 maxPoints 条;不收原话 q。
  */
 // 台词核对只看原话本身:模型常带说话人前缀(「乙:『……』」),线索里只有引号内那段。
 // 取引号内的文字(没有引号就去掉「名字:」前缀),去掉空白和标点后,必须是某条线索的子串。
@@ -242,11 +261,16 @@ export function normalizeNewPoints(raw, batch, maxPoints = 5) {
         per.get(cap).push(it);
     }
     for (const [cap, list] of per) {
-        const ok = normalizePoints(list, 50).filter(p => p.k !== '台词' || quoteInClues(p.t, cap.clues)).map((p) => {
-            if (p.d && !originInClues(p.d, cap.clues)) { const { d, ...rest } = p; return rest; }
-            return p;
+        const ok = normalizePoints(list, 50, 50).filter(p => p.k !== '台词' || quoteInClues(p.t, cap.clues)).map((p) => {
+            const { q, ...rest } = p; // 补挑的点来自提取模式的札记:那里没有原话可核,不收 q
+            if (rest.d && !originInClues(rest.d, cap.clues)) delete rest.d;
+            return rest;
         });
-        if (ok.length) out.set(cap, ok.slice(0, maxPoints));
+        // 两个名额分开数:线按 threadCapOf(maxPoints),其余按 maxPoints
+        let nT = 0, nO = 0;
+        const tMax = threadCapOf(maxPoints);
+        const kept = ok.filter(p => (isThreadKind(p.k) ? nT++ < tMax : nO++ < maxPoints));
+        if (kept.length) out.set(cap, kept);
     }
     return out;
 }
@@ -318,10 +342,14 @@ export async function foldNow(ctx) {
     const oldMem = data.memory;
     const oldSections = oldMem?.sections || sectionsFromText(oldMem?.text);
     batch.forEach(ensurePointIds);
-    const oldAnchors = activeAnchors(data);
+    // 线另列:所有没收的线(含这批和更晚的未折叠札记里的);两份锚点列表里不再出现线
+    const oldAnchors = activeAnchors(data).filter(notThread);
     const oldChapters = chaptersOf(oldMem, data.capsules); // 旧数据没有 chapters:内存里把现有前情当一篇
-    const newAnchors = deriveAnchors(batch, {}, batchIds);
-    const validIds = new Set([...oldAnchors, ...newAnchors].map(a => a.id));
+    const newAnchors = deriveAnchors(batch, {}, batchIds).filter(notThread);
+    const threads = openThreads(data);
+    const threadIds = new Set(threads.map(a => a.id));
+    const validIds = new Set([...oldAnchors, ...newAnchors, ...threads].map(a => a.id));
+    const span = floorSpan(ctx, batch); // 模型报的线的楼号只认这批记录覆盖的范围
 
     // 固定外貌与称呼:每条记录一行,格式同「人物变化」;没有就写(无)
     const looksText = batch.map((c, i) => c.looks?.length ? `【序号${i + 1}】${c.looks.map(x => `${x.who}:${x.t}`).join(';')}` : '').filter(Boolean).join('\n');
@@ -344,14 +372,16 @@ export async function foldNow(ctx) {
         + `\n\n【这批记录里出现的称呼】\n${callsText || '(无)'}`
         + (needy.length ? `\n\n【需要补必留点的记录线索】\n${needy.map(({ c, i }) => `【序号${i + 1}】\n${c.clues.map(x => `- ${x}`).join('\n')}`).join('\n')}` : '')
         + `\n\n【这批记录的新锚点】\n${newAnchors.map(a => anchorLineWithId(a, ctx)).join('\n') || '(无)'}`
-        + (factsBlock ? `\n\n${factsBlock}` : '');
+        + (factsBlock ? `\n\n${factsBlock}` : '')
+        + `\n\n【没收的线】\n${threads.map(a => anchorLineWithId(a, ctx)).join('\n') || '(无)'}`;
     const merged = await generateJson(ctx, PROMPT_FOLD_MERGE, user, { ...opts, alias: 'fold' });
     const draft = asText(merged.prelude);
     const sections = { prelude: draft };
     for (const k of SECTION_KEYS) if (k !== 'prelude') sections[k] = asText(merged[k]);
     if (!SECTION_KEYS.some(k => sections[k])) throw new Error('模型没有返回可用的长期记忆');
     sections.people = checkOrigins(ctx, data, sections.people);
-    const resolved = normalizeResolved(merged.resolved, validIds);
+    const resolved = dropThreadResolves(normalizeResolved(merged.resolved, validIds), (id) => threadIds.has(id)); // 线只能因重复被撤下
+    const threadRes = span ? applyThreadReports(merged.threads, threadIds, span.lo, span.hi, oldMem, threadSrcFloor(ctx, threads)) : { threadAsk: { ...(oldMem?.threadAsk || {}) }, threadMarks: { ...(oldMem?.threadMarks || {}) } };
     // 补挑的必留点:先临时挂到札记上,再派生锚点、去重;没提交成功就原样撤回
     const added = normalizeNewPoints(merged.newPoints, batch, maxPointsOf(settings));
     const prevPoints = new Map();
@@ -403,7 +433,7 @@ export async function foldNow(ctx) {
             chapters.push({ id: makeChapterId(), fromId: batch[0].fromId, toId: batch[batch.length - 1].toId, text: sections.prelude, gen: 1, ts: Date.now() });
         }
         sections.prelude = joinChapters(chapters);
-        const text = composeMemory(sections, anchorsText(finalAnchors));
+        const text = memoryTextOf(sections, finalAnchors);
         const tokens = await countTokens(ctx, text);
 
         // 等待期间聊天/札记可能变了:不再是同一批就放弃,留给下一次
@@ -418,7 +448,13 @@ export async function foldNow(ctx) {
         }
         data.versions.push({ ts: Date.now(), before: cloneMemory(oldMem), foldedIds: batch.map(c => c.id) });
         for (const id of Object.keys(itemNow)) if (!live.has(id)) delete itemNow[id]; // 锚点没了,现状一并清掉
-        data.memory = { sections, chapters, retired, itemNow, text, tokens, ts: Date.now() };
+        // 线的状态:待确认、提到的记号随这一版一起存(撤销折叠时整份 memory 退回,它们跟着退回);被否掉的楼、收好的楼原样带过来
+        const mem = { sections, chapters, retired, itemNow, text, tokens, ts: Date.now(),
+            threadAsk: threadRes.threadAsk, threadMarks: threadRes.threadMarks, threadNo: { ...(oldMem?.threadNo || {}) }, threadEnd: { ...(oldMem?.threadEnd || {}) } };
+        for (const id of Object.keys(retired)) delete mem.threadAsk[id]; // 因重复撤下的线不再等确认
+        data.memory = mem;
+        pruneThreadState(data);
+        pruneThreadLit(data);
         committed = true;
         for (const c of batch) c.folded = true; // 正文保留:撤销要能原样恢复,日后也供关键词召回
         trimVersions(ctx, data, versionLimit(settings));
@@ -436,9 +472,10 @@ export async function foldNow(ctx) {
     }
 }
 
+// 未折叠札记也要查:线可以在札记折叠之前就被撤下(因重复、用户确认收好),这些撤下记录不能被清掉
 function pointExists(data, id, batchIds) {
     for (const c of data.capsules) {
-        if ((!c.folded && !batchIds.has(c.id)) || !Array.isArray(c.points)) continue;
+        if (!Array.isArray(c.points)) continue;
         if (c.points.some((p, i) => (p.id || pointId(c, i)) === id)) return true;
     }
     return false;
@@ -481,7 +518,9 @@ export async function saveMemoryText(ctx, text) {
         const sections = sectionsFromText(t);
         const chapters = chaptersFromEdit(ctx, sections.prelude, chaptersOf(data.memory, data.capsules));
         sections.prelude = joinChapters(chapters);
-        const mem = { sections, chapters, retired: data.memory?.retired || {}, itemNow: data.memory?.itemNow || {}, text: '', tokens: 0, ts: Date.now() };
+        const old = data.memory;
+        const mem = { sections, chapters, retired: old?.retired || {}, itemNow: old?.itemNow || {}, text: '', tokens: 0, ts: Date.now() };
+        for (const f of ['threadAsk', 'threadNo', 'threadMarks', 'threadEnd']) if (old?.[f]) mem[f] = old[f]; // 线的状态不在编辑框里,原样带过来
         data.memory = mem;
         rebuildText(data);
         const n = await countTokens(ctx, mem.text);
@@ -491,12 +530,14 @@ export async function saveMemoryText(ctx, text) {
     refreshInject(ctx);
 }
 
-/** 手动撤下 / 恢复一条锚点。 */
+/** 手动撤下 / 恢复一条锚点(线也走这里:撤下的线算收好,点亮自动熄灭;恢复时清掉它记下的「收在哪一楼」)。 */
 export function retireAnchor(ctx, id, result = '手动撤下') {
     const data = peekData(ctx);
     if (!data?.memory) return false;
     data.memory.retired = data.memory.retired || {};
     data.memory.retired[id] = result;
+    if (data.memory.threadAsk?.[id]) delete data.memory.threadAsk[id];
+    pruneThreadLit(data);
     rebuildText(data);
     scheduleSave(ctx);
     refreshInject(ctx);
@@ -506,6 +547,7 @@ export function restoreAnchor(ctx, id) {
     const data = peekData(ctx);
     if (!data?.memory?.retired || data.memory.retired[id] === undefined) return false;
     delete data.memory.retired[id];
+    if (data.memory.threadEnd?.[id]) delete data.memory.threadEnd[id];
     rebuildText(data);
     scheduleSave(ctx);
     refreshInject(ctx);
@@ -540,18 +582,28 @@ export async function tidyAnchors(ctx) {
     const meta = ctx.chatMetadata;
     const opts = llmOptsFrom(ctx, settings);
     beginEvent(ctx);
-    const anchors = activeAnchors(data);
+    // 锚点在前、没收的线(含未折叠札记里的)在后,合起来分批;每批里线单独列一段
+    const threads = openThreads(data);
+    const threadIds = new Set(threads.map(a => a.id));
+    const anchors = [...activeAnchors(data).filter(notThread), ...threads];
     if (!anchors.length) return { resolved: 0, batches: 0, partial: false };
     const sec = oldMem.sections || sectionsFromText(oldMem.text);
     const head = `【当前状态】\n${asText(sec.now) || '(空)'}\n\n【时间线】\n${asText(sec.timeline) || '(空)'}\n\n【未结事项】\n${asText(sec.open) || '(空)'}`;
+    // 线的楼号范围:长期记忆覆盖到的楼(已折叠札记);还没有已折叠札记就退到全部札记
+    const span = floorSpan(ctx, data.capsules.filter(c => c.folded)) || floorSpan(ctx, data.capsules);
     const size = anchors.length > TIDY_BATCH_OVER ? TIDY_BATCH : anchors.length;
     const resolved = {};
+    const reports = [];
     let done = 0, failed = null;
     for (let i = 0; i < anchors.length; i += size) {
         const batch = anchors.slice(i, i + size);
+        const plain = batch.filter(a => !threadIds.has(a.id)), ths = batch.filter(a => threadIds.has(a.id));
         try {
-            const out = await generateJson(ctx, PROMPT_ANCHOR_TIDY, `${head}\n\n【生效中的锚点】\n${batch.map(a => anchorLineWithId(a, ctx)).join('\n')}`, opts);
-            Object.assign(resolved, normalizeResolved(out.resolved, new Set(batch.map(a => a.id))));
+            const out = await generateJson(ctx, PROMPT_ANCHOR_TIDY, `${head}\n\n【生效中的锚点】\n${plain.map(a => anchorLineWithId(a, ctx)).join('\n') || '(无)'}`
+                + `\n\n【没收的线】\n${ths.map(a => anchorLineWithId(a, ctx)).join('\n') || '(无)'}`, opts);
+            const batchIds = new Set(batch.map(a => a.id));
+            Object.assign(resolved, dropThreadResolves(normalizeResolved(out.resolved, batchIds), (id) => threadIds.has(id)));
+            if (Array.isArray(out.threads)) reports.push(...out.threads.filter(r => batchIds.has(String(r?.id ?? '').trim())));
             done++;
         } catch (err) {
             failed = err;
@@ -562,11 +614,15 @@ export async function tidyAnchors(ctx) {
     if (failed && !done) throw failed;
     if (liveMeta(ctx) !== meta || data.memory !== oldMem) return { skipped: 'stale' };
     const ids = Object.keys(resolved);
-    if (ids.length) {
+    const threadRes = reports.length && span ? applyThreadReports(reports, threadIds, span.lo, span.hi, oldMem, threadSrcFloor(ctx, threads)) : null;
+    if (ids.length || threadRes) {
         data.versions.push({ ts: Date.now(), before: cloneMemory(oldMem), foldedIds: [] });
         const itemNow = { ...(oldMem.itemNow || {}) };
         for (const id of ids) delete itemNow[id]; // 锚点没了,现状一并清掉
         data.memory = { ...oldMem, retired: { ...(oldMem.retired || {}), ...resolved }, itemNow, ts: Date.now() };
+        if (threadRes) { data.memory.threadAsk = threadRes.threadAsk; data.memory.threadMarks = threadRes.threadMarks; }
+        if (data.memory.threadAsk) { data.memory.threadAsk = { ...data.memory.threadAsk }; for (const id of ids) delete data.memory.threadAsk[id]; }
+        pruneThreadLit(data);
         rebuildText(data);
         trimVersions(ctx, data, versionLimit(settings));
         scheduleSave(ctx);

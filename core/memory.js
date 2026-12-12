@@ -2,7 +2,9 @@
 // 锚点不单独存正文:它是「已折叠札记的 points 去掉 retired」得到的派生视图,
 // 所以润色改不了它,删札记时它也跟着消失。
 
-import { ANCHOR_TITLE, POINT_KINDS, SECTION_KEYS, SECTION_TITLES } from './prompts.js';
+import {
+    ANCHOR_TITLE, POINT_KINDS, SECTION_KEYS, SECTION_TITLES, THREAD_CLOSED_MARK, THREAD_QUOTE_LABEL, THREAD_QUOTE_MAX, THREAD_TITLE, isThreadKind, threadCapOf,
+} from './prompts.js';
 
 // ── token 估算(预算用,同步、O(长度)) ──
 // 中日韩字符约 1 token/字,其余约 4 字符/token。精确计数留给写入时的 getTokenCountAsync。
@@ -23,12 +25,13 @@ const EMPTY_MARK = '(暂无)';
 const asText = (v) => (Array.isArray(v) ? v.map(String).join('\n') : String(v ?? '')).trim();
 export { asText };
 
-const HEAD_RE = new RegExp(`^##\\s*(${[...SECTION_TITLES, ANCHOR_TITLE].join('|')})\\s*$`, 'gm');
+// 「伏笔与约定」一节和锚点一样由系统派生;认出它的标题,免得用户贴回全文时它被并进「未结事项」
+const HEAD_RE = new RegExp(`^##\\s*(${[...SECTION_TITLES, THREAD_TITLE, ANCHOR_TITLE].join('|')})\\s*$`, 'gm');
 
-/** 按固定标题切开(兼容旧的四节文本,缺的节给空串)。键是中文标题;锚点节单列在 ANCHOR_TITLE 下。 */
+/** 按固定标题切开(兼容旧的四节文本,缺的节给空串)。键是中文标题;线与锚点两节单列在 THREAD_TITLE、ANCHOR_TITLE 下。 */
 export function parseSections(text) {
     const src = String(text || '');
-    const out = Object.fromEntries([...SECTION_TITLES, ANCHOR_TITLE].map(t => [t, '']));
+    const out = Object.fromEntries([...SECTION_TITLES, THREAD_TITLE, ANCHOR_TITLE].map(t => [t, '']));
     const marks = [...src.matchAll(HEAD_RE)];
     for (let i = 0; i < marks.length; i++) {
         const start = marks[i].index + marks[i][0].length;
@@ -50,9 +53,10 @@ export function sectionsFromText(text) {
     return sec;
 }
 
-/** 分节(+ 锚点文本)→ 全文。锚点为空就不出「## 锚点」一节。 */
-export function composeMemory(sections, anchorText = '') {
+/** 分节(+ 线文本 + 锚点文本)→ 全文。线、锚点为空就不出对应的一节;线在锚点之前。 */
+export function composeMemory(sections, anchorText = '', threadText = '') {
     const parts = SECTION_KEYS.map((key, i) => `## ${SECTION_TITLES[i]}\n${asText(sections?.[key]) || EMPTY_MARK}`);
+    if (threadText) parts.push(`## ${THREAD_TITLE}\n${threadText}`);
     if (anchorText) parts.push(`## ${ANCHOR_TITLE}\n${anchorText}`);
     return parts.join('\n\n');
 }
@@ -109,16 +113,23 @@ function joinKeys(keys, max) {
     return s;
 }
 
-/** 必留点解析:格式不对、类别不认识的丢掉,永远返回数组(不因为它让整则札记失败)。 */
-export function normalizePoints(raw, max = 5) {
+/**
+ * 必留点解析:格式不对、类别不认识的丢掉,永远返回数组(不因为它让整则札记失败)。
+ * 两个名额分开数:max 管台词、物品、数字、称呼、推测;threadMax 管约定、伏笔、心愿(默认按 threadCapOf(max):max 为 0 时线也不收)。
+ * 线可以带原话 q:去首尾空白、压掉换行,超过 THREAD_QUOTE_MAX 字的整条丢掉 q(截半句的原话没法逐字引用)。q 是否真在原文里由 verifyQuotes 另核。
+ */
+export function normalizePoints(raw, max = 5, threadMax = threadCapOf(max)) {
     if (!Array.isArray(raw)) return [];
     const out = [];
     const seen = new Set();
+    let nOther = 0, nThread = 0;
     for (const p of raw) {
-        if (out.length >= max) break;
+        if (nOther >= max && nThread >= threadMax) break;
         if (!p || typeof p !== 'object') continue;
         const k = String(p.k ?? '').trim();
         if (!POINT_KINDS.includes(k)) continue;
+        const thread = isThreadKind(k);
+        if (thread ? nThread >= threadMax : nOther >= max) continue;
         const t = String(p.t ?? '').replace(/\s+/g, ' ').trim().slice(0, POINT_TEXT_MAX);
         if (!t || seen.has(k + t)) continue;
         seen.add(k + t);
@@ -127,9 +138,38 @@ export function normalizePoints(raw, max = 5) {
             const d = String(p.d ?? '').replace(/\s+/g, ' ').trim().slice(0, POINT_ORIGIN_MAX);
             if (d) pt.d = d;
         }
+        if (thread) { // 原话只属于线;空串当没有
+            const q = typeof p.q === 'string' ? p.q.replace(/\s+/g, ' ').trim() : '';
+            if (q && q.length <= THREAD_QUOTE_MAX) pt.q = q;
+            nThread++;
+        } else nOther++;
         out.push(pt);
     }
     return out;
+}
+
+// 原话核对:去掉全部空白后比较(换行、缩进、全角空格不算改动)。
+const noSpace = (s) => String(s || '').replace(/\s+/g, '');
+const QUOTE_PAIRS = [['「', '」'], ['『', '』'], ['“', '”'], ['"', '"'], ['‘', '’']];
+/**
+ * 原话 q 必须原样出现在这则札记覆盖的楼层的净化正文里(texts = 各楼正文);对不上就只丢 q,这条线照留。
+ * 模型常给原话外面自己套一对引号:原样对不上时,去掉最外层一对引号再比一次。原地改 points,返回丢掉的条数。
+ */
+export function verifyQuotes(points, texts) {
+    if (!Array.isArray(points)) return 0;
+    let hay = null, n = 0;
+    for (const p of points) {
+        if (!p?.q) continue;
+        hay ??= noSpace((texts || []).join('\n'));
+        let core = noSpace(p.q);
+        let ok = core.length > 0 && hay.includes(core);
+        if (!ok) {
+            const pair = QUOTE_PAIRS.find(([a, b]) => core.startsWith(a) && core.endsWith(b) && core.length > 2);
+            if (pair) { core = core.slice(1, -1); ok = hay.includes(core); if (ok) p.q = p.q.trim().slice(1, -1).trim(); }
+        }
+        if (!ok) { delete p.q; n++; }
+    }
+    return n;
 }
 
 /** 人物动线条目:[{ who, t }],最多 4 条;格式不对当空。 */
@@ -286,19 +326,216 @@ export function anchorLine(a) {
     return s;
 }
 
-/** 锚点 → 「[类别] 内容」每行一条,按类别分组(组内保持来源顺序)。 */
+/** 锚点 → 「[类别] 内容」每行一条,按类别分组(组内保持来源顺序)。线(约定、伏笔、心愿)不在这里,见 threadsText。 */
 export function anchorsText(anchors) {
     const lines = [];
-    for (const k of POINT_KINDS) for (const a of anchors) if (a.k === k) lines.push(anchorLine(a));
+    for (const k of POINT_KINDS) if (!isThreadKind(k)) for (const a of anchors) if (a.k === k) lines.push(anchorLine(a));
     return lines.join('\n');
 }
 
-/** 同步重算 memory.text(分节 + 全部生效锚点)与 tokens 估值;注入不读这份,它只用于显示、导出和手动编辑。 */
+/** 线的行:`[类别] 短条｜原话:「q」`,没有 q 就没有后半。 */
+export const threadLine = (a) => `[${a.k}] ${a.t}${a.q ? `${THREAD_QUOTE_LABEL}「${a.q}」` : ''}`;
+/** 收好的线的行:`[类别·已收] 短条 → #N 结果`;没有楼号就省略 #N。 */
+/** 没有内容的结果(手动撤下、手动标为已收、旧版的「已了结」):行里不写箭头后半,免得把操作说明当成剧情交给模型。 */
+const BARE_RESULT_RE = /^(手动撤下|手动标为已收|已了结|已收)$/;
+export const closedThreadLine = (a, at, result) => {
+    const r = BARE_RESULT_RE.test(String(result || '').trim()) ? '' : String(result || '');
+    const tail = `${at ? `#${at} ` : ''}${r}`.trim();
+    return `[${a.k}·${THREAD_CLOSED_MARK}] ${a.t}${tail ? ` → ${tail}` : ''}`;
+};
+
+/** 生效锚点里的线 → 每行一条,按类别分组(组内保持来源顺序)。 */
+export function threadsText(anchors) {
+    const lines = [];
+    for (const k of POINT_KINDS) if (isThreadKind(k)) for (const a of anchors) if (a.k === k) lines.push(threadLine(a));
+    return lines.join('\n');
+}
+
+/** 全文 = 分节 + 线(只含已折叠札记里的,和锚点一致) + 其余锚点。 */
+export const memoryTextOf = (sections, anchors) => composeMemory(sections, anchorsText(anchors), threadsText(anchors));
+
+/** 同步重算 memory.text(分节 + 全部生效的线与锚点)与 tokens 估值;注入不读这份,它只用于显示、导出和手动编辑。 */
 export function rebuildText(data) {
     const mem = data?.memory;
     if (!mem) return;
-    mem.text = composeMemory(mem.sections, anchorsText(activeAnchors(data)));
+    mem.text = memoryTextOf(mem.sections, activeAnchors(data));
     mem.tokens = estimateTokens(mem.text);
+}
+
+// ── 线(约定、伏笔、心愿)的派生视图 ──
+// 线不另存正文:它就是札记里那三类必留点,所以和锚点一样「删札记就跟着消失」。
+// 和锚点不同的是:线不论札记折没折叠都算(刚埋下的线也要能在伏笔页里看到、点亮);撤下与否仍看 memory.retired。
+// 线的附加状态都按点 id 存,没有就当空:
+//   memory.threadAsk[id]   = { at, t }        模型说「收」了、等用户确认(at = 楼号,1 起)
+//   memory.threadNo[id]    = at               用户点过「还没收」的那一楼:新的「收」更靠后才再问
+//   memory.threadMarks[id] = [{ at, t }]      模型说「提」到了,最多 THREAD_MARKS_MAX 个,留最新的
+//   memory.threadEnd[id]   = { at, t, ts }    用户确认收好(或手动标为已收,at 为 null)
+//   data.threadLit         = [id, ...]        用户点亮的线(不在 memory 里:撤销折叠不熄灭)
+// 前四个在 memory 里:跟着折叠的版本记录一起存、一起撤销。
+
+export const THREAD_MARKS_MAX = 3;
+export const THREAD_LIT_MAX = 3;
+export const THREAD_NOTE_MAX = 60;
+
+const objOf = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+const marksOf = (mem, id) => { const m = objOf(mem?.threadMarks)[id]; return Array.isArray(m) ? m : []; };
+/** 点亮的线 id(原样读,不校验;校验见 litIds)。 */
+const rawLit = (data) => (Array.isArray(data?.threadLit) ? data.threadLit.filter(x => typeof x === 'string') : []);
+
+function eachThread(data, fn) {
+    for (const cap of data?.capsules || []) {
+        const pts = cap.points;
+        if (!Array.isArray(pts)) continue;
+        for (let i = 0; i < pts.length; i++) {
+            const p = pts[i];
+            if (!p || !isThreadKind(p.k)) continue;
+            fn(cap, p, p.id || pointId(cap, i));
+        }
+    }
+}
+
+/**
+ * 没收的线:所有札记(不论是否已折叠)里的约定、伏笔、心愿,去掉已撤下的。按来源顺序。
+ * 每条 { id, k, t, key, q, at(来源楼的楼层 id), folded, cap, p, ask, marks, lit }。
+ */
+export function openThreads(data) {
+    const out = [];
+    if (!data) return out;
+    const mem = data.memory;
+    const ret = objOf(mem?.retired);
+    const ask = objOf(mem?.threadAsk);
+    const lit = new Set(rawLit(data));
+    eachThread(data, (cap, p, id) => {
+        if (ret[id] !== undefined) return;
+        out.push({ id, k: p.k, t: p.t, key: p.key || '', q: p.q || '', at: p.at, folded: !!cap.folded, cap, p,
+            ask: ask[id] && typeof ask[id] === 'object' ? ask[id] : null, marks: marksOf(mem, id), lit: lit.has(id) });
+    });
+    return out;
+}
+
+/**
+ * 收好的线:已撤下的约定、伏笔、心愿(含旧数据里撤下的,它们没有 end)。
+ * 每条 { id, k, t, key, q, at, folded, cap, p, result, end, marks };end = { at, t, ts } 或 null。
+ * 顺序:按收的先后从新到旧(有 end.ts 的按时间,没有的排在后面、按来源从新到旧)。
+ */
+export function closedThreads(data) {
+    const out = [];
+    const mem = data?.memory;
+    const ret = objOf(mem?.retired);
+    if (!Object.keys(ret).length) return out;
+    const end = objOf(mem?.threadEnd);
+    let order = 0;
+    eachThread(data, (cap, p, id) => {
+        if (ret[id] === undefined) return;
+        const e = end[id] && typeof end[id] === 'object' ? end[id] : null;
+        out.push({ id, k: p.k, t: p.t, key: p.key || '', q: p.q || '', at: p.at, folded: !!cap.folded, cap, p,
+            result: String(ret[id] ?? ''), end: e, marks: marksOf(mem, id), order: order++ });
+    });
+    return out.sort((a, b) => (Number(b.end?.ts) || 0) - (Number(a.end?.ts) || 0) || b.order - a.order);
+}
+
+/** 点亮且仍然没收的线 id(已收、已删的自动不算)。 */
+export function litIds(data) {
+    const lit = rawLit(data);
+    if (!lit.length) return [];
+    const open = new Set(openThreads(data).map(t => t.id));
+    return lit.filter(id => open.has(id));
+}
+
+/** 点亮列表里去掉已收、已删的;有变化返回 true(调用方负责保存)。 */
+export function pruneThreadLit(data) {
+    if (!Array.isArray(data?.threadLit)) return false;
+    const keep = litIds(data);
+    if (keep.length === data.threadLit.length) return false;
+    if (keep.length) data.threadLit = keep; else delete data.threadLit;
+    return true;
+}
+
+/** memory 里的线状态去掉已经没有对应点的 id(札记作废、删除后);原地改,返回是否有变化。 */
+export function pruneThreadState(data, mem = data?.memory, floors = 0) {
+    if (!mem) return false;
+    const ids = new Set();
+    eachThread(data, (cap, p, id) => ids.add(id));
+    let changed = false;
+    // floors = 聊天现在的楼数(给了才查):从某一楼起往后全删掉之后,「收在第 N 楼」「第 N 楼好像收了」「第 N 楼提到」里 N 已经不存在的一并退回。
+    // 收的那一楼没了 = 这条线其实还没收:撤下记录和 threadEnd 一起清掉,它回到「还没收的」。
+    if (floors > 0) {
+        const gone = (at) => Number(at) > floors;
+        for (const [id, e] of Object.entries(objOf(mem.threadEnd))) {
+            if (!gone(e?.at)) continue;
+            delete mem.threadEnd[id];
+            if (mem.retired && mem.retired[id] !== undefined) delete mem.retired[id];
+            changed = true;
+        }
+        for (const [id, a] of Object.entries(objOf(mem.threadAsk))) if (gone(a?.at)) { delete mem.threadAsk[id]; changed = true; }
+        for (const [id, n] of Object.entries(objOf(mem.threadNo))) if (gone(n)) { delete mem.threadNo[id]; changed = true; }
+        for (const [id, list] of Object.entries(objOf(mem.threadMarks))) {
+            if (!Array.isArray(list)) continue;
+            const keep = list.filter(m => !gone(m?.at));
+            if (keep.length === list.length) continue;
+            if (keep.length) mem.threadMarks[id] = keep; else delete mem.threadMarks[id];
+            changed = true;
+        }
+    }
+    for (const f of ['threadAsk', 'threadNo', 'threadMarks', 'threadEnd']) {
+        const o = mem[f];
+        if (!o || typeof o !== 'object') continue;
+        for (const id of Object.keys(o)) if (!ids.has(id)) { delete o[id]; changed = true; }
+    }
+    return changed;
+}
+
+/** 模型的 threads → [{ id, state, at, t }],格式不对的丢掉(id 是否合法由 applyThreadReports 判断)。 */
+export function normalizeThreadReports(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const it of raw) {
+        const id = String(it?.id ?? '').trim();
+        const st = String(it?.state ?? '').trim();
+        const state = st === '收' || st === '収' ? '收' : st === '提' ? '提' : '';
+        if (!id || !state) continue;
+        const n = Number(it?.at);
+        out.push({ id, state, at: Number.isInteger(n) && it?.at !== null && it?.at !== '' ? n : null, t: oneLine(it?.t, THREAD_NOTE_MAX) });
+    }
+    return out;
+}
+
+/**
+ * 应用模型报的线(纯函数):validIds = 当时没收的线;[lo, hi] = 这批材料覆盖的楼号范围,at 不在范围内的按 hi 算。
+ *   收 → threadAsk[id] = { at, t }(已有的用新的覆盖;at 不比用户否掉的那一楼更靠后就不问);
+ *   提 → threadMarks[id] 追加 { at, t },同一楼只留一个,按楼号排,留最新的 THREAD_MARKS_MAX 个。
+ *   srcFloorOf(id) = 这条线埋下的楼号(可不传):「提」的楼号不比它靠后就不记。
+ * 返回 { threadAsk, threadMarks } 两张新表(不改 mem 原来的)。
+ */
+export function applyThreadReports(raw, validIds, lo, hi, mem, srcFloorOf = null) {
+    const threadAsk = { ...objOf(mem?.threadAsk) };
+    const threadMarks = {};
+    for (const [id, v] of Object.entries(objOf(mem?.threadMarks))) if (Array.isArray(v)) threadMarks[id] = v.slice();
+    const no = objOf(mem?.threadNo);
+    for (const r of normalizeThreadReports(raw)) {
+        if (!validIds.has(r.id)) continue;
+        const at = r.at !== null && r.at >= lo && r.at <= hi ? r.at : hi;
+        if (r.state === '收') {
+            if (Number.isFinite(Number(no[r.id])) && at <= Number(no[r.id])) continue;
+            threadAsk[r.id] = { at, t: r.t };
+        } else {
+            // 埋下它的那一楼(或更早)不算「又提到」:真模型常把刚埋下的线原样报成「提」
+            const src = srcFloorOf ? Number(srcFloorOf(r.id)) || 0 : 0;
+            if (src && at <= src) continue;
+            const list = (threadMarks[r.id] || []).filter(m => m.at !== at);
+            list.push({ at, t: r.t });
+            list.sort((a, b) => a.at - b.at);
+            threadMarks[r.id] = list.slice(-THREAD_MARKS_MAX);
+        }
+    }
+    return { threadAsk, threadMarks };
+}
+
+/** 因「重复」以外的原因撤下线的 resolved 条目丢掉(线了结要用户确认);重复的认中日英三种写法。 */
+export const DUP_RE = /重复|重複|duplicate/i;
+export function dropThreadResolves(resolved, isThread) {
+    for (const id of Object.keys(resolved)) if (isThread(id) && !DUP_RE.test(resolved[id])) delete resolved[id];
+    return resolved;
 }
 
 // ── 锚点去重(只在折叠时跑,O(锚点数²),平时收发消息不碰) ──

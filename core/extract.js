@@ -2,6 +2,7 @@
 // 纯字符串逻辑,不碰酒馆;一律从原始 mes 里取(不经提纯,提纯可能把这些标签删掉)。
 
 import { isStory } from './state.js';
+import { threadCapOf } from './prompts.js';
 
 export const EXTRACT_MAX = 1500;
 export const TITLE_MAX = 24;
@@ -102,21 +103,22 @@ export function titleFromText(text) {
 
 /**
  * 一轮 → 提取结果。只看这一轮的 AI 楼。取不到摘要返回 null。
- * 返回 { text, title, points: [{k,t,key}] }(points 只来自伏笔标签)。
+ * 返回 { text, title, points: [{k,t,key}] }(points 只来自伏笔标签,条数按线的名额 threadCapOf(maxPoints))。
  */
 export function extractRound(ctx, round, source, maxPoints = 5) {
     const parts = [];
     const fore = [];
+    const tMax = threadCapOf(maxPoints); // 伏笔是线:名额跟其余类别分开,maxPoints 为 0 时也不收
     for (const i of round.idxs) {
         const m = ctx.chat[i];
         if (!m || m.is_user) continue;
         const t = extractFromMes(m.mes, source.rule);
         if (t) parts.push(t);
-        for (const l of foreshadowLines(m.mes, source.foreshadowTag, maxPoints)) if (!fore.includes(l)) fore.push(l);
+        for (const l of foreshadowLines(m.mes, source.foreshadowTag, tMax)) if (!fore.includes(l)) fore.push(l);
     }
     if (!parts.length) return null;
     const text = parts.join('\n');
-    const points = fore.slice(0, Math.max(0, maxPoints)).map(t => ({ k: '伏笔', t: t.slice(0, 120), key: '' }));
+    const points = fore.slice(0, tMax).map(t => ({ k: '伏笔', t: t.slice(0, 120), key: '' })); // 没有原话 q:提取模式不调模型
     return { text, title: titleFromText(text), points };
 }
 

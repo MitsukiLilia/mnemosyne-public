@@ -4,12 +4,32 @@ export const SECTION_KEYS = ['prelude', 'people', 'now', 'timeline', 'open'];
 export const SECTION_TITLES = ['前情', '人物与关系', '当前状态', '时间线', '未结事项'];
 export const ANCHOR_TITLE = '锚点';
 /** 必留点的固定类别;顺序即显示与注入时的分组顺序。 */
-export const POINT_KINDS = ['台词', '物品', '数字', '称呼', '约定', '伏笔', '推测'];
+export const POINT_KINDS = ['台词', '物品', '数字', '称呼', '约定', '伏笔', '心愿', '推测'];
+/**
+ * 「线」:约定、伏笔、心愿三类必留点。它们有自己的名额(每则札记最多 THREAD_POINTS_MAX 条,和其余五类分开算),
+ * 可以带原话 q;折叠和整理锚点时模型只报「收」「提」,由用户确认后才撤下;注入时单独成「伏笔与约定」一节。
+ */
+export const THREAD_KINDS = ['约定', '伏笔', '心愿'];
+export const isThreadKind = (k) => THREAD_KINDS.includes(k);
+export const THREAD_POINTS_MAX = 12;
+/** 线的名额:maxPoints 为 0(不收必留点)时线也不收,否则固定 THREAD_POINTS_MAX 条。 */
+export const threadCapOf = (maxPoints) => (Math.floor(Number(maxPoints) || 0) > 0 ? THREAD_POINTS_MAX : 0);
+/** 原话 q 的字数上限。 */
+export const THREAD_QUOTE_MAX = 80;
+/** 注入与全文里「线」这一节的标题。 */
+export const THREAD_TITLE = '伏笔与约定';
+export const THREAD_HEADER = '以下是故事里埋下的线。还没有交代的,供需要时接上,不必急着回收,也不要在一次回复里集中回收;带「原话」或附了当时原文的,直接引用时逐字照原话,只是呼应时也要对准其中的物件、数字和细节;标了「用户打算近期回收」的,只在眼下的场景和时机自然合适时顺势接上,时机没到就不要提它,也不要为它跳过时间;标了「已收」或「可能已在 #」的是已经发生过的事,只用来保持前后一致,不要再写一遍。';
+/** 线的行里用到的固定标签(存档与注入都用中文,注入时由 localizeInjection 换成记录语言)。 */
+export const THREAD_QUOTE_LABEL = '｜原话:';
+export const THREAD_LIT_LABEL = '｜用户打算近期回收';
+export const THREAD_ASK_LABEL = (n, t) => `｜可能已在 #${n} 收过:${t}`;
+export const THREAD_CLOSED_MARK = '已收';
 
-/** 札记提示词。n = 每则札记最多收几条必留点。 */
+/** 札记提示词。n = 每则札记最多收几条必留点(不含线);线另算,名额见 threadCapOf。 */
 export function capsulePrompt(n) {
+    const tn = threadCapOf(n);
     return `你是一名剧情记录员。下面按时间顺序给出若干「轮」对话(每轮由用户的发言与角色的回复组成,带轮号),请为它们写剧情记录。
-若用户消息开头附有「不会变的事实」「上一段记录结束时」「已记下的固定信息」,它们是供你参照的材料,不是要记录的对话。
+若用户消息开头附有「不会变的事实」「上一段记录结束时」「已记下的固定信息」「没收的线」,它们是供你参照的材料,不是要记录的对话。
 
 记录要求:
 1. 如实记录剧情事实:不评判、不删减、不美化、不说教;只写原文中发生过的事,不推测、不补充原文没有的内容。
@@ -20,7 +40,7 @@ export function capsulePrompt(n) {
 6. points 是这条记录的「必留点」:只收以后还会用到、概括时最容易丢的细节。
    判断标准是「主线」:跟主要人物之间的关系、他们长期的目标与处境有关,隔很多轮之后还可能被回想、被提起的才收。
    只在某一个独立事件内部起作用、事件结束就用不上的细节不收,写进 text 即可:事件里的目标物、线索、工具,次要人物的交易与数值,次要人物说的话,主要人物就事论事的分析与讨论。
-   类别固定为下面七种之一(k 字段):
+   类别固定为下面八种之一(k 字段):
    - 台词:主要人物之间表露心意、立场或关系的话,以后可能被回想起来的,逐字照抄原文,不改写;每个说话人在一条记录里最多 1 句。
    - 物品:物品的归属与易手(谁给了谁、谁拿走了、谁弄丢了、谁弄坏了);对主要人物有长期意义的物件(信物、礼物、会一直留在身边的东西)第一次出现时也收。
      物品类可以多一个 d 字段:优先写这件东西固定的外观(颜色、材质、形状、数量、上面的字或图案),其次才是来历和寓意,尽量用原文词句,100 字以内;
@@ -28,12 +48,17 @@ export function capsulePrompt(n) {
      原文没写的不补、不推测象征意义,没有就不给 d。
    - 数字:跟主要人物长期相关的金额、日期、次数、年龄、编号等具体数值。
    - 称呼:称呼的变化(谁开始改口怎么叫谁)。
-   - 约定:双方说定的约定、承诺、誓言。
-   - 伏笔:被刻意提起却还没有交代的线索。
+   - 约定:双方明确说定、留待日后兑现的约定、承诺、誓言。当场或紧接着就兑现的日常小事不收;已经生效并一直持续的生活安排、规矩、常驻的关系(住在一起、每天做某事、已经结下的契约)不是待兑现的约定,写进 text 或 shifts;两人商量好并已着手执行的当下对策也不算。
+   - 伏笔:被刻意提起却还没有交代的线索:留白未解的异常细节、被隐瞒的真相、暗中埋下的隐患。普通的背景说明、已经讲明因果的铺垫不算。
+   - 心愿:某个人自己许下、写下或说出口的愿望和憧憬(想去哪里、想吃什么、想要什么、希望有一天能怎样),没有和别人说定,但以后可能被实现或被提起。日记、便条、清单上写的愿望也算。
+     已经决定并着手去做的打算、对策、计划不是心愿,写进 text 或 shifts;敌意、图谋、阴谋也不是心愿,构成悬念的记成伏笔。
    - 推测:角色的怀疑、误会、动摇、还没证实的猜测(t 里写清是谁的、猜的什么);已被原文证实的事实不算。
-   t 是一句短条;key 是 t 里最能用来匹配的原样词(专名、物品名、称呼),照原文写,拿不准就留空字符串。
-   key 可以用「/」写最多 3 个别名(原文里对同一样东西的不同叫法),照原文写。
-   宁缺毋滥:每条记录最多 ${n} 条,没有值得留的就输出空数组,不要凑数。
+   t 是一句短条;key 是 t 里最能用来匹配的原样词(专名、物品名、称呼),照原文写,拿不准就留空字符串。不要单独拿几乎每轮都出场的主要人物名当 key。
+   key 可以用「/」写最多 3 个别名(原文里对同一样东西的不同叫法),照原文写;约定、伏笔、心愿三类优先选日后兑现或重提时最可能出现的词(特有的物件、地点、时机)。
+   约定、伏笔、心愿三类尽量带上 q 字段(原话):这条线里以后最容易被引错的原文,逐字照抄(一句台词、一行字、清单上的一条,或埋下伏笔的那句叙述),${THREAD_QUOTE_MAX} 字以内;t 仍是一句短条。
+     q 必须是原文里连续出现的原样文字,不改写、不拼接、不翻译;原文里确实没有适合照抄的才不给 q。
+   宁缺毋滥:约定、伏笔、心愿三类合计每条记录最多 ${tn} 条;其余五类合计每条记录最多 ${n} 条;两个名额分开算。没有值得留的就输出空数组,不要凑数。
+   这一段里角色一口气写下、许下好几条(清单、日记)时,逐条收,不要合并成一条概括。
    若用户消息末尾附有「易漏线索」,那只是本地挑出的参考片段,不是清单,不必逐条采用。
 
 7. shifts:本段里状态发生变化的人物,每人一条 {"who":"人名","t":"从甲到乙,因为什么"},甲乙是变化前后的态度、目标或打算;没有变化就输出空数组,最多 4 条,不要为凑数硬写。
@@ -66,22 +91,38 @@ export function capsulePrompt(n) {
    - 拿不准不报,宁可漏报。
    - was、now 各 60 字以内,now 尽量用原文词句。
 
+14. threads:若用户消息里附有「没收的线」(此前埋下、还没有了结的约定、伏笔、心愿,每条带方括号 id),它们同样是参照材料。这是与 capsules 并列的顶层字段;没有附这份列表、或这几轮没有涉及其中任何一条,就给空数组。
+${threadReportRules('这几轮对话里', '', '- round:发生在哪一轮(轮号)。').split('\n').map(l => '   ' + l).join('\n')}
+
 输出:只输出一个 JSON 对象,不要解释,不要代码围栏。每一轮都必须恰好被一条记录覆盖,不遗漏、不重复:
-{"capsules":[{"rounds":[1],"title":"……","text":"……","date":"……","dateSaid":"","points":[{"k":"物品","t":"……","key":"……/……","d":"……"},{"k":"约定","t":"……","key":"……"}],"shifts":[{"who":"……","t":"……"}],"now":"……","looks":[{"who":"……","t":"……"}],"calls":[{"who":"……","to":"……","as":"……","changed":false}],"keys":["……","……"]}],"conflicts":[{"round":1,"src":"fact","about":"……","was":"……","now":"……"}]}`;
+{"capsules":[{"rounds":[1],"title":"……","text":"……","date":"……","dateSaid":"","points":[{"k":"物品","t":"……","key":"……/……","d":"……"},{"k":"约定","t":"……","key":"……"},{"k":"心愿","t":"……","key":"……","q":"……"}],"shifts":[{"who":"……","t":"……"}],"now":"……","looks":[{"who":"……","t":"……"}],"calls":[{"who":"……","to":"……","as":"……","changed":false}],"keys":["……","……"]}],"conflicts":[{"round":1,"src":"fact","about":"……","was":"……","now":"……"}],"threads":[{"id":"……","state":"收","round":1,"t":"……"}]}`;
 }
 
-/** 撤下锚点的判断规则:折叠与「整理锚点」两个提示词共用。itemTail = 物品「不撤」后面的补充说法;proofNote = 推测被证实时额外要做的事(整理锚点时没有)。 */
-export const anchorRetireRules = (itemTail = '', proofNote = '') => `- 约定:已经兑现、被明确取消或被明确违背,算了结。
-- 伏笔:已经揭晓、有了交代,算了结。
-- 物品:只有「用掉了、以后不会再被提起」的(吃掉的食物、用完的药、花掉的钱)才撤下。
+/**
+ * 撤下锚点的判断规则:折叠与「整理锚点」两个提示词共用。itemTail = 物品「不撤」后面的补充说法;proofNote = 推测被证实时额外要做的事(整理锚点时没有)。
+ * 约定、伏笔、心愿(线)不在这里:它们只能因「重复」被 resolved 撤下,了结与否走 threadReportRules。
+ */
+export const anchorRetireRules = (itemTail = '', proofNote = '') => `- 物品:只有「用掉了、以后不会再被提起」的(吃掉的食物、用完的药、花掉的钱)才撤下。
   送出、易手、丢失、损毁都不撤${itemTail};只属于已结束事件的,见下面「随事件结束」。
 - 称呼:被新的称呼取代,旧称呼算过期。
 - 推测:被后文证实的撤下,result 写「已证实:……」${proofNote};被证伪的撤下,result 写「已证伪:……」;仍未揭晓或拿不准的不撤。
 - 数字、台词:后文明确更正或作废时撤下;只属于已结束事件的,见下面「随事件结束」。
 - 随事件结束:只属于某个已经结束的独立事件、主要人物以后不会再提的物品、数字、台词,撤下,result 写「随事件结束」;每条锚点末尾括注了它出自哪几楼、哪条记录,对照时间线判断那件事是否已经结束;事件还没结束,或者它已经成了主要人物之间的话题,不撤。
-- 重复:同一件事被记了不止一条(例如同一个约定被重申、同一个数字在不同类别里各记一次),保留信息最全或最新的一条,其余撤下,result 写「重复」。`;
+- 重复:同一件事被记了不止一条(例如同一个约定被重申、同一个数字在不同类别里各记一次),保留信息最全或最新的一条,其余撤下,result 写「重复」。
+  「没收的线」(约定、伏笔、心愿)里同一条线被记了两次的,也用 resolved 撤下多余的那条,result 写「重复」;除了重复,不要用 resolved 撤下约定、伏笔、心愿。`;
 
-export const PROMPT_FOLD_MERGE = `你是一名剧情记忆整理员。给你若干份材料:①当前长期记忆的各分节(可能为空;前情一节只给已有前情的结尾);②现有「锚点」列表(每条带方括号 id);③一批较早的剧情记录(按时间顺序,每条前括注楼层范围,如 #3–8,有日期的再带〔日期〕);④这批记录里的人物变化(shifts,可能没有);⑤个别记录的原文线索(可能没有);⑥这批记录带来的新锚点(同样带 id);⑦这批记录里写到的固定外貌与出现的称呼(可能没有);⑧不会变的事实(用户确认,可能没有)。请把它们合并成新的长期记忆。
+/**
+ * 线(约定、伏笔、心愿)的报告规则:折叠与「整理锚点」共用。模型只报「收」「提」,撤不撤由用户确认。
+ * where = 去哪里找(这批记录 / 时间线等);atNote = at 写哪一楼的说明。
+ */
+export const threadReportRules = (where, atNote, atLine = `- at:发生在哪一楼(数字),${atNote}。`) => `线(约定、伏笔、心愿)由用户自己确认收没收好,你不要撤下它们,只通过 threads 报告${where}与它们有关的进展:
+- state 只有两种:「收」= 这条线在${where}彻底了结了;「提」= ${where}明确又提到了这条线、为它做了准备或推进了一部分,但还没有彻底了结。拿不准是不是收完了,一律标「提」。没有提到的线不输出;一条线刚埋下的那一处不算「提」,之后再次说起才算。
+- 了结的标准:约定已经全部兑现、被明确取消或被明确违背(有好几项、只完成一部分的,或只是在准备、重申的,标「提」);伏笔已经揭晓,而且故事里相关的当事人也已经知道,或那个隐患已经落定(只向读者交代、当事人还不知情的,标「提」);心愿已经真的实现,或本人明确放弃(梦里、想象里、嘴上说说的不算)。
+${atLine}
+- t:怎么收的或提到了什么,一句话,60 字以内。
+- threads 里的 id 必须来自「没收的线」列表。`;
+
+export const PROMPT_FOLD_MERGE = `你是一名剧情记忆整理员。给你若干份材料:①当前长期记忆的各分节(可能为空;前情一节只给已有前情的结尾);②现有「锚点」列表(每条带方括号 id,不含约定、伏笔、心愿);③一批较早的剧情记录(按时间顺序,每条前括注楼层范围,如 #3–8,有日期的再带〔日期〕);④这批记录里的人物变化(shifts,可能没有);⑤个别记录的原文线索(可能没有);⑥这批记录带来的新锚点(同样带 id,同样不含那三类);⑦这批记录里写到的固定外貌与出现的称呼(可能没有);⑧不会变的事实(用户确认,可能没有);⑨所有「没收的线」(约定、伏笔、心愿,同样带 id,含这批记录新埋下的和更晚的记录里的,可能带「原话」)。请把它们合并成新的长期记忆。
 
 长期记忆固定分五节:
 - prelude(本篇前情):只为这批新记录写一段连贯的叙事,接在已有前情之后。
@@ -98,7 +139,7 @@ export const PROMPT_FOLD_MERGE = `你是一名剧情记忆整理员。给你若�
   没有内容的行不写。只用文字描述,不写好感度之类的数值。
 - now(当前状态):当前的地点、故事内的时间、在场人物、正在进行的事,几行就够。故事内的时间以最新一条记录的日期为准。
 - timeline(时间线):按时间顺序的要点,每行一条,带 #楼层。记录带了日期的,时间线对应那行在 #楼层 后面写上该日期(如「#3–8 8月19日 ……」);记录没带日期的不要自己补。时间线是骨架不是复述:每行一句话,只写节点(什么时候、发生了什么转折),细节交给前情和锚点。总数不超过 30 行;超过时,把最早的若干条合并成按阶段概括的一行(如「#起–止 这一阶段的主线」,有日期的写起止日期),越早的越概括,最近的保持逐条。
-- open(未结事项):尚未解决的矛盾、悬念、待办,每行一条;已经解决的从中移除。锚点里已有的伏笔、约定不要在这里重复。
+- open(未结事项):尚未解决的矛盾、悬念、待办,每行一条;已经解决的从中移除。「没收的线」里已有的约定、伏笔、心愿不要在这里重复。
 
 人物更新规则:
 a. 没有变化的人物原样保留,只改有变化的人物。
@@ -121,7 +162,9 @@ ${anchorRetireRules(',改写它的现状(见下面的 items)', ',并把这件事
 - at:这个现状对应的最近楼号(数字)。
 - merge:同一件东西在不同记录里各记了一条时,把其他条的 id 放进来。拿不准是不是同一件就不合并(同名不等于同一件)。
 - items 里的 id 必须来自上面两份锚点列表,并且必须是物品类。
-拿不准的不要撤。resolved 里的 id 必须来自上面两份锚点列表。被撤下的结果只在构成剧情转折时才写进 timeline,不要逐条记。
+拿不准的不要撤。resolved 里的 id 必须来自上面两份锚点列表或「没收的线」(后者只限重复)。被撤下的结果只在构成剧情转折时才写进 timeline,不要逐条记。
+
+${threadReportRules('这批记录里', '必须是这批记录覆盖的楼号(见记录前括注的 #楼层)')}
 
 规则:
 1. 旧记忆里仍然有效的事实要保留;新记录与旧记忆冲突时以新记录为准。
@@ -129,10 +172,10 @@ ${anchorRetireRules(',改写它的现状(见下面的 items)', ',并把这件事
 3. 人名、称呼、地名、专有名词一律照原文写法。
 4. 若材料⑧附有「不会变的事实(用户确认)」:这些是用户亲自确认的事实,各分节的内容不得与之矛盾。事实由系统另行保管并单独交给写作模型,不要把它们抄进人物的「特征」或其他分节。
 
-补充必留点:材料⑤列出的记录没有必留点,请从它的摘要和线索里挑出以后还会用到的细节(标准同记录阶段:只收跟主线有关的,只在单个事件里起作用的不收),通过 newPoints 输出 {"cap":记录序号,"k":类别,"t":"一句短条","key":"原样关键词","d":"物品才有,可省略"}。类别同锚点的七种;台词必须从该记录的线索里原样截取,不得改写或自拟;物品的 d 优先写这件东西固定的外观(颜色、材质、形状、数量、上面的字或图案),其次才是来历和寓意,尽量用原文词句,100 字以内,只能取自该记录的线索,线索里没写就不给;没有值得留的就给空数组,宁缺毋滥。
+补充必留点:材料⑤列出的记录没有必留点,请从它的摘要和线索里挑出以后还会用到的细节(标准同记录阶段:只收跟主线有关的,只在单个事件里起作用的不收),通过 newPoints 输出 {"cap":记录序号,"k":类别,"t":"一句短条","key":"原样关键词","d":"物品才有,可省略"}。类别同记录阶段的八种,名额也同记录阶段(约定、伏笔、心愿三类和其余五类分开算);台词必须从该记录的线索里原样截取,不得改写或自拟;物品的 d 优先写这件东西固定的外观(颜色、材质、形状、数量、上面的字或图案),其次才是来历和寓意,尽量用原文词句,100 字以内,只能取自该记录的线索,线索里没写就不给;没有值得留的就给空数组,宁缺毋滥。
 
-输出:只输出一个 JSON 对象,不要解释,不要代码围栏;前五个字段都是字符串,人物/当前状态/时间线/未结事项内部用换行分条;没有要撤下的、没有要改的物品、没有要补的就给空数组:
-{"prelude":"……","people":"……","now":"……","timeline":"……","open":"……","resolved":[{"id":"……","result":"……"}],"items":[{"id":"……","now":"……","at":1,"merge":["……"]}],"newPoints":[{"cap":1,"k":"台词","t":"……","key":"……"}]}`;
+输出:只输出一个 JSON 对象,不要解释,不要代码围栏;前五个字段都是字符串,人物/当前状态/时间线/未结事项内部用换行分条;没有要撤下的、没有要改的物品、没有要报的线、没有要补的就给空数组:
+{"prelude":"……","people":"……","now":"……","timeline":"……","open":"……","resolved":[{"id":"……","result":"……"}],"items":[{"id":"……","now":"……","at":1,"merge":["……"]}],"threads":[{"id":"……","state":"收","at":1,"t":"怎么收的,一句话"},{"id":"……","state":"提","at":1,"t":"提到了什么,一句话"}],"newPoints":[{"cap":1,"k":"台词","t":"……","key":"……"}]}`;
 
 export const PROMPT_FOLD_POLISH = `你是一名文字润色师。给你①一段「前情」草稿;②几段取自原文的文风样本。请把草稿润色成与样本文风一致的叙事文字。
 
@@ -157,13 +200,15 @@ export const PROMPT_CHAPTER_MERGE = `你是一名前情编辑。给你两篇按�
 输出:只输出合并后的前情正文。`;
 
 /** 整理锚点:只判断哪些已经了结或过期。 */
-export const PROMPT_ANCHOR_TIDY = `你是一名锚点整理员。给你当前的状态、时间线、未结事项,以及一批生效中的「锚点」(每条带方括号 id,末尾括注出处)。请判断哪些锚点已经「了结」或「过期」,通过 resolved 把它们撤下,并写一句结果。
+export const PROMPT_ANCHOR_TIDY = `你是一名锚点整理员。给你当前的状态、时间线、未结事项,一批生效中的「锚点」(每条带方括号 id,末尾括注出处),以及「没收的线」(约定、伏笔、心愿,同样带 id,可能带「原话」)。请判断哪些锚点已经「了结」或「过期」,通过 resolved 把它们撤下,并写一句结果。
 
 ${anchorRetireRules()}
-拿不准的不要撤。resolved 里的 id 必须来自下面给出的锚点列表。
+拿不准的不要撤。resolved 里的 id 必须来自下面给出的锚点列表或「没收的线」(后者只限重复)。
 
-输出:只输出一个 JSON 对象,不要解释,不要代码围栏;没有要撤下的就给空数组:
-{"resolved":[{"id":"……","result":"……"}]}`;
+${threadReportRules('时间线、当前状态、未结事项里', '照时间线里的 #楼号 写')}
+
+输出:只输出一个 JSON 对象,不要解释,不要代码围栏;没有要撤下的、没有要报的线就给空数组:
+{"resolved":[{"id":"……","result":"……"}],"threads":[{"id":"……","state":"收","at":1,"t":"……"}]}`;
 
 /** 人物与关系节注入时附在标题下的一句。 */
 export const PEOPLE_HEADER = '以下是人物此刻的惯性方向,用来保持行为前后一致;不要复述,也不要在正文里解释变化的原因。旧状态不代表现在仍然持续,以新发生的为准。';
@@ -188,9 +233,9 @@ export const DATE_SAME_DAY = '与当前同一天';
 // ── 记录语言 ──
 // 提示词本身始终是中文;记录语言选日语或英语时,在系统提示词末尾追加一段,让模型用那种语言书写自由内容。
 // 程序靠它们识别结构的固定标签(字段名、类别名、人物块行首)不换,注入给主模型时再由 localizeInjection 换成对应语言的写法。
-const FIXED_LABELS_NOTE = '以下是程序识别用的固定标签,照原样写,不要翻译:JSON 的字段名和 src 的两个取值(fact、record);k 的七个类别名(台词、物品、数字、称呼、约定、伏笔、推测);人物块的「### 名字」标题与行首的「倾向:」「当前:」「来由:」「特征:」「称呼:」;「#楼层」的写法;现场快照里列出在场人物的那一行以「在场:」开头。';
+const FIXED_LABELS_NOTE = '以下是程序识别用的固定标签,照原样写,不要翻译:JSON 的字段名和 src 的两个取值(fact、record);k 的八个类别名(台词、物品、数字、称呼、约定、伏笔、心愿、推测);threads 里 state 的两个取值(收、提);因重复撤下时 result 写的「重复」;人物块的「### 名字」标题与行首的「倾向:」「当前:」「来由:」「特征:」「称呼:」;「#楼层」的写法;现场快照里列出在场人物的那一行以「在场:」开头。';
 const freeTextNote = (langName) => `
-语言:凡是由你自由书写的内容,一律用${langName}写:标题、记录正文、必留点的短条与来历、现场快照、故事内日期、固定外貌与称呼的描述、不一致提醒里的说法、人物变化、各分节的正文、撤下锚点时写的结果,都是。从原文照抄的部分(台词、专有名词、关键词)保持原文,一个字都不改。
+语言:凡是由你自由书写的内容,一律用${langName}写:标题、记录正文、必留点的短条与来历、现场快照、故事内日期、固定外貌与称呼的描述、不一致提醒里的说法、人物变化、各分节的正文、撤下锚点时写的结果、线的进展说明,都是。从原文照抄的部分(台词、原话 q、专有名词、关键词)保持原文,一个字都不改。
 ${FIXED_LABELS_NOTE}`;
 const LANG_NOTES = {
     ja: freeTextNote('日语(日本語)'),
@@ -217,16 +262,19 @@ const LOCALES = {
         titles: {
             '前情': 'これまでのあらすじ', '人物与关系': '人物と関係', '当前状态': '現在の状況', '时间线': '時系列',
             '未结事项': '未解決の事項', '锚点': '覚えておく要点', '相关的旧记录': '関連する過去の記録', '近期记录': '最近の記録',
-            [FACTS_TITLE]: '変わらない事実',
+            [FACTS_TITLE]: '変わらない事実', [THREAD_TITLE]: '伏線と約束',
         },
         recentNote: (n) => `(直近 ${n} 件。それ以前はあらすじを参照)`,
-        kinds: { '台词': '台詞', '物品': '物品', '数字': '数字', '称呼': '呼び方', '约定': '約束', '伏笔': '伏線', '推测': '推測' },
+        kinds: { '台词': '台詞', '物品': '物品', '数字': '数字', '称呼': '呼び方', '约定': '約束', '伏笔': '伏線', '心愿': '願い', '推测': '推測' },
+        closedKind: (k) => `${k}·回収済み`,
+        quote: '｜原文どおり:', lit: '｜ユーザーが近いうちに回収するつもり', ask: (n) => `｜#${n} で回収済みかもしれない:`,
         headers: [
             [MEMORY_HEADER, 'これまでの物語の記憶(長期記憶と最近の記録)を時系列で示す。参照用であり、返答の中でこの記憶そのものを繰り返したり、言及したりしないこと。「どれくらい前」に触れるときは、現在の状況の日付と記録に記された日付の差から数え、印象で決めないこと。メッセージの数は日数ではなく、記録に同じ日と記された出来事は同じ日に起きたことである。'],
             [FACTS_HEADER, '以下の各項目はユーザー本人が確認したもので、物語が進んでも変わらない。以降の記憶や本文にこれと食い違う記述があれば、ここを優先すること。'],
             [PEOPLE_HEADER, '以下は人物たちの今の向きを示す。行動の一貫性を保つために使い、復唱しない。変化の理由を本文で説明しない。古い状態が今も続いているとは限らず、新しく起きたことを優先する。'],
             [RECALL_HEADER, '以下は今の展開に関わる過去の記録で、当時の細部を残している。思い出すための参考であり、復唱しない。'],
             [EXCERPT_LABEL, '  当時の本文:'],
+            [THREAD_HEADER, '以下は物語に張られた線である。まだ明かされていないものは必要なときにつなげるためのもので、回収を急がず、一度の返答でまとめて回収しないこと。「原文どおり」や当時の本文が付いたものは、直接引用するときは一字一句そのまま使い、踏まえるだけのときも品物・数字・細部を正確に合わせること。「ユーザーが近いうちに回収するつもり」とあるものは、今の場面と時機が自然に合うときだけつなげ、まだその時でなければ触れず、そのために時間を飛ばさないこと。「回収済み」や「で回収済みかもしれない」とあるものはすでに起きた出来事であり、前後の一貫性を保つためだけに使い、もう一度書かないこと。'],
         ],
         origin: '｜由来:', itemNow: '｜現状:', unconfirmed: '（未確認）',
         lean: '傾向$1', current: '現在$1', cause: '経緯$1', present: 'その場にいる人物$1', looks: '特徴$1', calls: '呼び方$1',
@@ -235,17 +283,20 @@ const LOCALES = {
     en: {
         titles: {
             '前情': 'Story So Far', '人物与关系': 'Characters and Relationships', '当前状态': 'Current State', '时间线': 'Timeline',
-            '未结事项': 'Open Threads', '锚点': 'Details to Remember', '相关的旧记录': 'Related Earlier Records', '近期记录': 'Recent Records',
-            [FACTS_TITLE]: 'Fixed Facts',
+            '未结事项': 'Unresolved Matters', '锚点': 'Details to Remember', '相关的旧记录': 'Related Earlier Records', '近期记录': 'Recent Records',
+            [FACTS_TITLE]: 'Fixed Facts', [THREAD_TITLE]: 'Open Threads and Promises',
         },
         recentNote: (n) => ` (latest ${n} entries; earlier ones are covered in Story So Far)`,
-        kinds: { '台词': 'Line', '物品': 'Item', '数字': 'Number', '称呼': 'Form of address', '约定': 'Promise', '伏笔': 'Foreshadowing', '推测': 'Speculation' },
+        kinds: { '台词': 'Line', '物品': 'Item', '数字': 'Number', '称呼': 'Form of address', '约定': 'Promise', '伏笔': 'Foreshadowing', '心愿': 'Wish', '推测': 'Speculation' },
+        closedKind: (k) => `${k}, resolved`,
+        quote: ' | Exact words: ', lit: ' | The user plans to resolve this soon', ask: (n) => ` | May already have been resolved at #${n}: `,
         headers: [
             [MEMORY_HEADER, 'Below is the memory of the story so far (long-term memory and recent records), in chronological order. It is for reference only; do not repeat it or mention the memory itself in your reply. When something is described as "how long ago", subtract the date on the record from the date in the current state; do not go by impression. The number of messages is not a number of days, and events marked with the same date on the records happened on the same day.'],
             [FACTS_HEADER, 'Each item below was confirmed by the user in person and does not change with the story. If the memory or text below says anything that conflicts with it, this takes precedence.'],
             [PEOPLE_HEADER, 'Below is where each character is currently heading, to keep their behavior consistent. Do not repeat it, and do not explain the reasons for a change in the prose. An older state may no longer hold; what happened most recently takes precedence.'],
             [RECALL_HEADER, 'Below are earlier records related to the current scene, kept with their original details. They are for recollection only; do not repeat them.'],
             [EXCERPT_LABEL, '  Original text: '],
+            [THREAD_HEADER, 'Below are threads planted in the story. The open ones are here so you can pick them up when it fits; do not rush to resolve them, and do not resolve several in a single reply. Where an entry carries "Exact words" or the original text, quote it word for word when quoting directly, and match its objects, numbers and details when only alluding to it. Entries marked "The user plans to resolve this soon" should be picked up only when the current scene and timing naturally fit; if the moment has not come, leave them unmentioned and do not skip time for their sake. Entries marked "resolved" or "may already have been resolved" have already happened; use them only to stay consistent and do not write them again.'],
         ],
         origin: ' | Origin: ', itemNow: ' | Now: ', unconfirmed: ' (unconfirmed)',
         lean: 'Tendency: ', current: 'Currently: ', cause: 'Reason: ', present: 'Present: ', looks: 'Features: ', calls: 'Forms of address: ',
@@ -256,7 +307,9 @@ const LOCALES = {
 const TITLE_RE = new RegExp(`^## (${Object.keys(LOCALES.ja.titles).join('|')})(?:\\(最近 (\\d+) 条,更早的见前情\\))?$`, 'gm');
 // 近期记录、召回记录行首的日期标记:`· 〔8月19日〕` 或 `· #3–8 〔8月19日·与当前同一天〕`。只认「· 」开头的行,记录正文里的〔〕不动
 const DATE_MARK_RE = new RegExp(`^(· (?:#\\d+(?:–\\d+)? )?)〔([^〕\\n]*?)(·${DATE_SAME_DAY})?〕`, 'gm');
-const KIND_RE = new RegExp(`^\\[(${Object.keys(LOCALES.ja.kinds).join('|')})\\] `, 'gm');
+// 类别标签:`[伏笔] ` 或收好的线 `[伏笔·已收] `
+const KIND_RE = new RegExp(`^\\[(${Object.keys(LOCALES.ja.kinds).join('|')})(·${THREAD_CLOSED_MARK})?\\] `, 'gm');
+const THREAD_ASK_RE = /｜可能已在 #(\d+) 收过:/g;
 
 /**
  * 注入文本的标签换成记录语言的写法(记录语言为中文时原样返回)。存档和解析仍用中文标签,这里只改交给主模型的那份文本。
@@ -270,8 +323,9 @@ export function localizeInjection(text, lang) {
     for (const [zh, tr] of L.headers) s = s.split(zh).join(tr);
     return s
         .replace(TITLE_RE, (m, t, n) => `## ${L.titles[t]}${n ? L.recentNote(n) : ''}`)
-        .replace(KIND_RE, (m, k) => `[${L.kinds[k]}] `)
+        .replace(KIND_RE, (m, k, closed) => `[${closed ? L.closedKind(L.kinds[k]) : L.kinds[k]}] `)
         .replace(/｜来历:/g, L.origin).replace(/｜现状:/g, L.itemNow).replace(/（未证实）$/gm, L.unconfirmed)
+        .split(THREAD_QUOTE_LABEL).join(L.quote).split(THREAD_LIT_LABEL).join(L.lit).replace(THREAD_ASK_RE, (m, n) => L.ask(n))
         .replace(label('倾向'), L.lean).replace(label('当前'), L.current).replace(label('来由'), L.cause)
         .replace(label('特征'), L.looks).replace(label('称呼'), L.calls)
         .replace(DATE_MARK_RE, (m, head, date, same) => {

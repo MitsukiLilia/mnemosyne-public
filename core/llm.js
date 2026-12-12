@@ -60,7 +60,9 @@ export function parseLenientJson(raw) {
     if (!raw) return null;
     const s = String(raw).trim();
     const tryParse = (t) => {
-        try { const v = JSON.parse(t); return (v && typeof v === 'object') ? v : null; } catch { return null; }
+        const once = (x) => { try { const v = JSON.parse(x); return (v && typeof v === 'object') ? v : null; } catch { return null; } };
+        // 原样解析失败再补一次:模型偶尔把字段的值整个漏掉(真模型下见过 "rounds":, ),补成 null 交给后面的规范化按「没给」处理
+        return once(t) || once(t.replace(/("[^"\\\n]{1,40}"\s*:)\s*(?=[,}\]])/g, '$1null'));
     };
     // 答案通常在最后:围栏从后往前试,每个围栏各试各的,不覆写原文。
     const fences = [...s.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];

@@ -14,10 +14,11 @@ import { status, emitChange, pushNotice, subscribe } from './core/bus.js';
 import { alertsOf } from './core/memory.js';
 import { createPanel } from './ui/panel.js';
 import { resetJump } from './core/jump.js';
-import { ICON_MENU } from './ui/icons.js';
+import { ICON_MENU, ICON_CLOSE } from './ui/icons.js';
+import { openThreads, setThreadLit } from './core/threads.js';
 
 // 自报家门:排查「更新了却在跑旧码」时,控制台比对版本号即知真伪。
-export const MNEMO_VERSION = '0.7.3';
+export const MNEMO_VERSION = '0.8.0';
 globalThis.__MNEMO_VERSION = MNEMO_VERSION;
 console.info(`[Mnemosyne] v${MNEMO_VERSION} 已加载`);
 
@@ -163,12 +164,56 @@ function syncFabAlert() {
     fab?.classList.toggle('mn-alert', !!(status.error || status.foldError || pending));
 }
 
+// ── 点亮中的线:输入框上方的一条细栏 ──
+// 点亮会一直保持到用户取消或这条线收好;写着写着容易忘了它还亮着(模型每一轮都会被告知「打算近期回收」),
+// 所以在输入框上方常驻一行:看得见哪几条亮着,点 × 直接熄灭,点文字打开伏笔页。没有点亮的线时整条不存在,不占地方。
+// 放进酒馆的 #form_sheld、排在输入框前面(普通文档流,不用 fixed:酒馆页面带 transform 时 fixed 的位置不可信)。
+let litBar = null;
+function syncLitBar() {
+    let lit = [];
+    try {
+        const ctx = getCtx();
+        if (getSettings(ctx).enabled) lit = openThreads(peekData(ctx)).filter(t => t.lit);
+    } catch { /* 取不到聊天时当没有 */ }
+    const host = document.getElementById('form_sheld');
+    if (!lit.length || !host) { litBar?.remove(); litBar = null; return; }
+    if (!litBar) {
+        litBar = document.createElement('div');
+        litBar.id = 'mnemosyne-lit';
+        litBar.addEventListener('click', (e) => {
+            const off = e.target.closest('[data-off]');
+            if (off) { setThreadLit(getCtx(), off.dataset.off, false); return; }
+            if (e.target.closest('[data-open]')) panel.open('threads');
+        });
+    }
+    if (litBar.parentNode !== host) host.insertBefore(litBar, host.firstChild);
+    const sig = lit.map(t => `${t.id}\u0001${t.t}`).join('\u0002');
+    if (litBar.dataset.sig === sig) return;
+    litBar.dataset.sig = sig;
+    litBar.dataset.theme = getSettings(getCtx()).theme;
+    litBar.replaceChildren(...lit.map((t) => {
+        const chip = document.createElement('span');
+        chip.className = 'mn-lit-chip';
+        const text = document.createElement('button');
+        text.type = 'button'; text.className = 'mn-lit-text'; text.dataset.open = '1';
+        text.title = '点亮中的线,打开伏笔页';
+        text.textContent = `点亮中:${t.t}`;
+        const off = document.createElement('button');
+        off.type = 'button'; off.className = 'mn-lit-off'; off.dataset.off = t.id;
+        off.title = '熄灭'; off.setAttribute('aria-label', '熄灭');
+        off.innerHTML = ICON_CLOSE;
+        chip.append(text, off);
+        return chip;
+    }));
+}
+
 let wasEnabled = null;
 function onSettingsChanged() {
     const ctx = getCtx();
     resumeAutoFold(); // 改了设置(换模型、调上限……):自动折叠要是暂停着,恢复
     const enabled = !!getSettings(ctx).enabled;
     ensureFab();
+    syncLitBar();
     if (enabled && wasEnabled === false && peekData(ctx)) {
         // 关闭期间的编辑、删楼都没有核对过:重新启用时整本核对一次
         beginEvent(ctx);
@@ -191,6 +236,7 @@ function main() {
     } catch { /* 挂不上就用酒馆加载的那份 */ }
     panel = createPanel({ getCtx, onSettingsChanged });
     subscribe(syncFabAlert);
+    subscribe(syncLitBar);
     const ctx = getCtx();
     wasEnabled = !!getSettings(ctx).enabled;
     const { eventSource, eventTypes: ev } = ctx;

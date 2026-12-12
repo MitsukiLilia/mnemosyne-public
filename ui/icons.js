@@ -24,6 +24,10 @@ export const ICON_PIN = S('<path d="M9 3.5h6l-.8 5.2 3 3.3H6.8l3-3.3L9 3.5Z"/><p
 export const ICON_SEARCH = S('<circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/>');
 export const ICON_LATEST = S('<path d="M12 4v11"/><path d="m6.5 10 5.5 5.5L17.5 10"/><path d="M6 20h12"/>');
 export const ICON_SWAP = S('<path d="M8 5v14"/><path d="m4.5 15.5 3.5 3.5 3.5-3.5"/><path d="M16 19V5"/><path d="m12.5 8.5 3.5-3.5 3.5 3.5"/>');
+// 伏笔页签:两颗四芒星连一条线(线宽和其他图标一样)
+export const ICON_THREAD = S('<path d="M7 3.5c.3 2.2 1.1 3.3 3.3 4-2.2.7-3 1.8-3.3 4-.3-2.2-1.1-3.3-3.3-4 2.2-.7 3-1.8 3.3-4Z"/><path d="M16.5 12c.3 2.5 1.3 3.8 3.8 4.5-2.5.7-3.5 2-3.8 4.5-.3-2.5-1.3-3.8-3.8-4.5 2.5-.7 3.5-2 3.8-4.5Z"/><path d="m9.3 9.8 4.4 4.2"/>');
+/** 伏笔页的星:空心 = 没收,实心 = 点亮 / 收好的端点;颜色全由 .mn-th-star 的 CSS 决定。cls 可含 lit / on / sm。 */
+export const threadStar = (cls = '') => `<svg class="mn-th-star${cls ? ' ' + cls : ''}" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5c.6 4.8 2.3 7.6 7.5 9.5-5.2 1.9-6.9 4.7-7.5 9.5-.6-4.8-2.3-7.6-7.5-9.5 5.2-1.9 6.9-4.7 7.5-9.5Z"/></svg>`;
 export const ICON_FOLD = S('<path d="M5 8l7 4 7-4"/><path d="M5 13l7 4 7-4"/><path d="M12 3v5"/>');
 
 // 装饰件(占位线稿,后续会换成烧制素材;class 名是换素材的挂点)
