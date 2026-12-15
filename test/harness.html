@@ -3421,10 +3421,13 @@ T('T62 跳转:不存在 / 不支持 / 正常 / 忙;加载提示;在正文里定�
     const tr = target.getBoundingClientRect(), br = box.getBoundingClientRect();
     check('T62.10 定位:核心部分找不到退到命中词,跳过收起的折叠块,把那一处滚到屏幕中间', scrolls.length === 1 && tr.top >= br.top && tr.bottom <= br.bottom, `${scrolls.length} ${tr.top - br.top}`);
     scrolls.length = 0;
+    // 假指令不滚动(真酒馆会滚到楼顶):v0.9.1 起停下后核对楼顶不在可视区,会直接把楼顶摆进来;按文字定位的平滑滚动不该有
+    const floorTopIn = () => { const t = box.querySelector('.mes[mesid="6"]').getBoundingClientRect().top, b = box.getBoundingClientRect(); return t >= b.top && t <= b.top + box.clientHeight; };
     r = await jumpMod.jumpToFloor(ctxNow(), 6, { find: ['页面上没有的字'] });
-    check('T62.11 找不到:不动,不报错', r.ok === true && scrolls.length === 0);
+    check('T62.11 找不到:不按文字定位,不报错,停在楼顶', r.ok === true && scrolls.every(o => o.behavior === 'auto') && floorTopIn(), JSON.stringify(scrolls));
+    scrolls.length = 0;
     r = await jumpMod.jumpToFloor(ctxNow(), 6, { find: '收起来的怀表' });
-    check('T62.12 只在收起的折叠块里有:当作找不到', r.ok === true && scrolls.length === 0);
+    check('T62.12 只在收起的折叠块里有:当作找不到', r.ok === true && scrolls.every(o => o.behavior === 'auto') && floorTopIn(), JSON.stringify(scrolls));
     box.scrollTo = () => { throw new Error('mock: 滚动出错'); };
     r = await jumpMod.jumpToFloor(ctxNow(), 6, { find: '找到了那只怀表' });
     check('T62.13 定位过程出任何异常都吞掉', r.ok === true);
@@ -3643,7 +3646,7 @@ T('T65 搜索视图:开关、状态保留、排序、分页、摘录展开、点
     // 点摘录:跳转并把摘录交给定位
     const box = buildChatDom(120, { htmlOf: (i) => i === 6 ? `<p>于是她又看了看怀表一号然后才走开了</p>${'<p>填充</p>'.repeat(40)}<p>于是她又看了看怀表四号然后才走开了</p>` : `第${i + 1}楼` });
     const scrolls = []; box.scrollTo = (o) => { scrolls.push(o); box.scrollTop = o.top; };
-    c7().querySelectorAll('.mn-sr-snip')[3].click(); await sleep(40);
+    c7().querySelectorAll('.mn-sr-snip')[3].click(); await sleep(450); // 跳转要等滚动停下再核对一次(约 200 毫秒)
     const p4 = [...box.querySelectorAll('.mes[mesid="6"] p')].find(p => p.textContent.includes('怀表四号'));
     check('T65.18 点某条摘录:面板收起,跳到那一楼,并滚到那条摘录所在的位置', !api.panel.isOpen() && slash.calls.length === 1 && slash.calls[0].text === '/chat-jump 6' && scrolls.length === 1
         && p4.getBoundingClientRect().top >= box.getBoundingClientRect().top && p4.getBoundingClientRect().bottom <= box.getBoundingClientRect().bottom, `${slash.calls.length} ${scrolls.length}`);
@@ -3656,8 +3659,8 @@ T('T65 搜索视图:开关、状态保留、排序、分页、摘录展开、点
     check('T65.21b 没有结果在等时重新打开不抢焦点', sroot().activeElement !== inp());
     // 点卡片头:跳到楼顶
     scrolls.length = 0;
-    cards().find(x => x.dataset.floor === '10').querySelector('.mn-sr-top').click(); await sleep(40);
-    check('T65.22 点卡片头:跳到那一楼的楼顶(不做定位)', !api.panel.isOpen() && slash.calls[1]?.text === '/chat-jump 10' && scrolls.length === 0);
+    cards().find(x => x.dataset.floor === '10').querySelector('.mn-sr-top').click(); await sleep(450);
+    check('T65.22 点卡片头:跳到那一楼的楼顶(不做文字定位;假指令不滚动,停下后核对时直接把楼顶摆进来)', !api.panel.isOpen() && slash.calls[1]?.text === '/chat-jump 10' && scrolls.every(o => o.behavior === 'auto'), JSON.stringify(scrolls));
     api.panel.open();
     check('T65.22b 标记换到新点的那张', sroot().querySelector('.mn-sr-card.last')?.dataset.floor === '10' && !sroot().querySelector('.mn-sr-snip.last'));
     // 关闭搜索视图
@@ -3687,6 +3690,117 @@ T('T65 搜索视图:开关、状态保留、排序、分页、摘录展开、点
     check('T65.30 输入框聚焦时后台重绘照旧跳过', panelMod.panelStats.renders === n0 && inp().value === '打到一半' && sroot().activeElement === inp());
     inp().blur();
     api.panel.close(); jumpMod.resetJump(); removeChatDom();
+});
+
+// ════════ v0.9.1:跳转落地后再核对一次;聊天没读出来时不动记忆 ════════
+// 假聊天区关掉浏览器的滚动锚定:真酒馆里楼层变高时目标会被挤走,这里要能复现
+function growAbove(box, upto, px) { for (let i = 0; i < upto; i++) { const m = box.querySelector(`.mes[mesid="${i}"]`); m.style.minHeight = (parseFloat(m.style.minHeight) + px) + 'px'; } }
+const centered = (box, el) => { const r = el.getBoundingClientRect(), b = box.getBoundingClientRect(); const mid = (r.top + r.bottom) / 2; return r.top >= b.top && r.bottom <= b.top + box.clientHeight && Math.abs(mid - (b.top + box.clientHeight / 2)) <= box.clientHeight / 3; };
+
+T('T66 跳转落地核对:途中楼层变高会重新对准;用户动了不纠正;最多重试 3 次', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    preload(10);
+    const slash = fakeSlash(); world.slash = slash; world.parser = { commands: { 'chat-jump': {} } };
+    const mk = () => {
+        const box = buildChatDom(20, { htmlOf: (i) => i === 12 ? `${'<p>填充</p>'.repeat(6)}<p>车站的灯塔下放着一把伞</p>` : `第${i + 1}楼的正文` });
+        box.style.overflowAnchor = 'none';
+        return box;
+    };
+    const target = (box) => [...box.querySelectorAll('.mes[mesid="12"] p')].find(p => p.textContent.includes('灯塔'));
+    // ① 平滑滚动开始后,目标楼上方几楼变高:停下后核对、直接定位
+    let box = mk();
+    let scrolls = [];
+    const realTo = box.scrollTo.bind(box);
+    box.scrollTo = (o) => { scrolls.push(o); realTo({ top: o.top, behavior: 'auto' }); if (o.behavior === 'smooth') setTimeout(() => growAbove(box, 10, 300), 30); };
+    let t0 = performance.now();
+    let r = await jumpMod.jumpToFloor(ctxNow(), 12, { find: '灯塔' });
+    const ms1 = performance.now() - t0;
+    check('T66.1 途中上方楼层加高 3000 像素:停下后重新定位,命中文字在可视区中部', r.ok === true && centered(box, target(box)) && scrolls.length === 2 && scrolls[0].behavior === 'smooth' && scrolls[1].behavior === 'auto', JSON.stringify(scrolls) + ' ' + (target(box).getBoundingClientRect().top - box.getBoundingClientRect().top));
+    check('T66.2 等到滚动停下(约 200 毫秒没有滚动事件)才核对,不会久等', ms1 >= 200 && ms1 < 1500, ms1.toFixed(0));
+    check('T66.3 「回到最新」按最终位置摆(目标离底部远,按钮在)', !!latestBtn());
+    // ② 等待期间用户滚了一下滚轮:不再纠正,马上放开
+    box = mk(); scrolls = [];
+    const realTo2 = box.scrollTo.bind(box);
+    box.scrollTo = (o) => { scrolls.push(o); realTo2({ top: o.top, behavior: 'auto' }); if (o.behavior === 'smooth') setTimeout(() => { box.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 40 })); growAbove(box, 10, 300); }, 30); };
+    t0 = performance.now();
+    r = await jumpMod.jumpToFloor(ctxNow(), 12, { find: '灯塔' });
+    const ms2 = performance.now() - t0;
+    check('T66.4 用户滚了滚轮:不再纠正(只有最初那次平滑滚动),也不等满', r.ok === true && scrolls.length === 1 && scrolls[0].behavior === 'smooth' && !centered(box, target(box)) && ms2 < 200, `${JSON.stringify(scrolls)} ${ms2.toFixed(0)}ms`);
+    eq('T66.5 放弃核对后马上可以再跳(busy 已放开)', (await jumpMod.jumpToFloor(ctxNow(), 3)).ok, true);
+    // 页面别处的按键、点按也算
+    box = mk(); scrolls = [];
+    const realTo3 = box.scrollTo.bind(box);
+    box.scrollTo = (o) => { scrolls.push(o); realTo3({ top: o.top, behavior: 'auto' }); if (o.behavior === 'smooth') setTimeout(() => { document.body.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'a' })); growAbove(box, 10, 300); }, 30); };
+    await jumpMod.jumpToFloor(ctxNow(), 12, { find: '灯塔' });
+    check('T66.6 页面上按了一下键:同样放弃', scrolls.length === 1, JSON.stringify(scrolls));
+    // ③ 高度一直在变:最多重新定位 3 次,console.info 一句,busy 放开
+    box = mk(); scrolls = [];
+    const realTo4 = box.scrollTo.bind(box);
+    box.scrollTo = (o) => { scrolls.push(o); realTo4({ top: o.top, behavior: 'auto' }); setTimeout(() => growAbove(box, 10, 200), 30); };
+    const infos = []; const oldInfo = console.info; console.info = (...a) => { infos.push(a.join(' ')); };
+    try { r = await jumpMod.jumpToFloor(ctxNow(), 12, { find: '灯塔' }); } finally { console.info = oldInfo; }
+    check('T66.7 一直在变:重新定位正好 3 次(加上最初那次共 4 次滚动),然后停下', r.ok === true && scrolls.length === 4 && scrolls.slice(1).every(o => o.behavior === 'auto'), JSON.stringify(scrolls));
+    check('T66.8 停下时 console.info 一句,不弹提示', infos.filter(x => x.includes('仍没对准')).length === 1 && !toasts.length, JSON.stringify(infos));
+    eq('T66.9 之后 busy 已放开', (await jumpMod.jumpToFloor(ctxNow(), 3)).ok, true);
+    // ④ 等待途中切了聊天:马上放开,不摆按钮
+    box = mk();
+    const realTo5 = box.scrollTo.bind(box);
+    box.scrollTo = (o) => { realTo5({ top: o.top, behavior: 'auto' }); };
+    t0 = performance.now();
+    const p = jumpMod.jumpToFloor(ctxNow(), 12, { find: '灯塔' });
+    await sleep(30);
+    jumpMod.resetJump();
+    r = await p;
+    check('T66.10 等待途中切了聊天:马上结束,不摆按钮', r.ok === true && performance.now() - t0 < 200 && !latestBtn(), (performance.now() - t0).toFixed(0));
+    // ⑤ 找不到文字:楼顶在可视区就算对了,不再动
+    box = mk(); scrolls = [];
+    box.scrollTop = 1200; // 第 13 楼楼顶在可视区里
+    box.scrollTo = (o) => { scrolls.push(o); };
+    await jumpMod.jumpToFloor(ctxNow(), 12, { find: '页面上没有的字' });
+    check('T66.11 找不到文字、楼顶已在可视区:不动', scrolls.length === 0 && box.scrollTop === 1200, JSON.stringify(scrolls));
+    jumpMod.resetJump(); removeChatDom();
+});
+
+T('T67 聊天没读出来(只剩开场白)时不动记忆;读出来后照常;删楼照旧回退', async () => {
+    await resetWorld({ reserve: 3, memoryVersions: 5 });
+    await loadHistory(12); await backfillAll();
+    S({ autoRecord: false });
+    await recorder.foldNowExclusive(ctxNow());
+    const full = chat.slice();
+    const snap = JSON.stringify(data());
+    const hidden0 = chat.map(m => +m.is_system).join('');
+    check('T67.0 前置:有札记、长期记忆、隐藏登记', data().capsules.length > 0 && !!data().memory?.text && data().hiddenIds.length > 0 && data().versions.length === 1);
+    // 读文件失败:酒馆把聊天当成新的,只剩一条新造的开场白(没有我们的楼层 id),元数据还在
+    status.notices.length = 0; toasts.length = 0;
+    const saves0 = counters.saves, calls0 = ext.calls, batch0 = fx.calls.batch;
+    chat.length = 0;
+    chat.push({ name: 'Char', is_user: false, is_system: false, mes: '开场白:车站的灯还亮着。', extra: {}, send_date: Date.now() });
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'unread'); await sleep(30); await api.whenIdle();
+    check('T67.1 札记、长期记忆、版本链、隐藏登记都没变', JSON.stringify(data()) === snap);
+    check('T67.2 没有排保存、没有通知、没有催记录', counters.saves === saves0 && !status.notices.length && fx.calls.batch === batch0, `saves +${counters.saves - saves0} notices=${JSON.stringify(status.notices.map(n => n.msg))}`);
+    check('T67.3 注入照常重算,注入的仍是已有记忆', ext.calls > calls0 && ext.last?.value?.includes('## 近期记录'), String(ext.last?.value).slice(0, 200));
+    // 这期间换开场白(swipe)、重新启用插件:也不核对
+    await eventSource.emit(eventTypes.MESSAGE_SWIPED, 0); await sleep(30);
+    check('T67.4 只剩开场白时 swipe 开场白:不核对,数据不变', JSON.stringify(data()) === snap && counters.saves === saves0 && !status.notices.length);
+    S({ enabled: false }); api.handlers.onSettingsChanged();
+    S({ enabled: true }); api.handlers.onSettingsChanged(); await sleep(30);
+    check('T67.5 只剩开场白时重新启用:不做整本核对,数据不变', JSON.stringify(data()) === snap && !status.notices.length);
+    // 聊天重新读出来:照常核对,什么都没坏
+    chat.length = 0; chat.push(...full);
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'reloaded'); await sleep(30); await api.whenIdle();
+    check('T67.6 重新读出来:整本核对通过,记忆、隐藏一切照旧,没有通知', JSON.stringify(data()) === snap && chat.map(m => +m.is_system).join('') === hidden0 && !status.notices.length, JSON.stringify(status.notices.map(n => n.msg)));
+    // 没有札记的聊天只剩一条:不受影响(本来就没有可核对的)
+    // 正常删楼:照旧回退
+    const folded = data().capsules.find(c => c.folded);
+    const delIdx = idxOfCap(folded).ti;
+    chat.splice(delIdx, 1);
+    await eventSource.emit(eventTypes.MESSAGE_DELETED, chat.length);
+    check('T67.7 正常删楼(删到已折叠的札记):照旧回退并提示', status.notices.some(n => n.msg.includes('长期记忆已回退')) && !data().capsules.some(c => c.id === folded.id), JSON.stringify(status.notices.map(n => n.msg)));
+    // 删到只剩一楼:走删楼路径,照旧核对(不被当成没读出来)
+    status.notices.length = 0;
+    chat.splice(1);
+    await eventSource.emit(eventTypes.MESSAGE_DELETED, chat.length);
+    check('T67.8 删到只剩一楼:删楼路径照旧核对,札记作废、隐藏登记清掉', data().capsules.length === 0 && data().hiddenIds.length === 0, `caps=${data().capsules.length} hidden=${data().hiddenIds.length}`);
 });
 
 // ════════ v0.8.0:线(约定、伏笔、心愿)——心愿、名额、原话、收/提、确认、点亮、注入 ════════

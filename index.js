@@ -18,7 +18,7 @@ import { ICON_MENU, ICON_CLOSE } from './ui/icons.js';
 import { openThreads, setThreadLit } from './core/threads.js';
 
 // 自报家门:排查「更新了却在跑旧码」时,控制台比对版本号即知真伪。
-export const MNEMO_VERSION = '0.9.0';
+export const MNEMO_VERSION = '0.9.1';
 globalThis.__MNEMO_VERSION = MNEMO_VERSION;
 console.info(`[Mnemosyne] v${MNEMO_VERSION} 已加载`);
 
@@ -58,6 +58,18 @@ function handleVerify(ctx, res, label) {
     emitChange();
 }
 
+// ── 聊天看起来没读出来 ──
+// 酒馆重新加载聊天时如果读文件失败,会把它当成新聊天、只留一条开场白。这时拿记忆去和楼层核对,
+// 札记会全部对不上:作废、长期记忆回退、隐藏登记清空——而保存一旦没被拦住,这些就真的写进了存档。
+// 所以「已经有要和楼层对上的记录(札记、隐藏登记),聊天却只有 ≤1 楼」时,这一次什么都不动,等聊天真的读出来再核对。
+// 只看这两条。在酒馆里删楼走 MESSAGE_DELETED,不经过这里。手动改聊天文件只剩开场白、或导入一份只有开场白却带着旧记忆的聊天,
+// 也会被认成这样:后果只是记忆暂时没被整理(面板照旧显示旧记忆),等聊天里有了第二楼、下次换回这个聊天时照常核对。
+function looksUnread(ctx, data) {
+    if (!data) return false;
+    const hasRecords = (data.capsules?.length ?? 0) > 0 || (data.hiddenIds?.length ?? 0) > 0;
+    return hasRecords && (ctx.chat?.length ?? 0) <= 1;
+}
+
 // ── 事件 ──
 function onReceived() {
     const ctx = getCtx();
@@ -85,6 +97,8 @@ function onSent() {
 function onFloorChanged(index) {
     const ctx = getCtx();
     if (!getSettings(ctx).enabled || !Number.isInteger(index)) return;
+    // 没读出来的聊天里改开场白、换开场白:那一楼没有我们的楼层 id,核对会把所有札记当成被删。同上,不动
+    if (looksUnread(ctx, peekData(ctx))) { console.info('[Mnemosyne] 聊天看起来没有读出来,这次改动不核对记忆'); inject.refreshInject(ctx); return; }
     beginEvent(ctx);
     const res = verifyFloor(ctx, index);
     handleVerify(ctx, res, `第 ${index + 1} 楼变了`);
@@ -109,6 +123,12 @@ function onChatChanged() {
     syncRefs(ctx);
     const s = getSettings(ctx);
     const data = peekData(ctx);
+    if (looksUnread(ctx, data)) { // 不核对、不整理隐藏、不催记录、不改数据、不排保存;注入的仍是已有的记忆
+        console.info('[Mnemosyne] 聊天看起来没有读出来(只有开场白,记忆里却有札记),这次不核对记忆,等聊天重新读出来');
+        inject.refreshInject(ctx);
+        emitChange();
+        return;
+    }
     if (data?.backfill?.running) { data.backfill.running = false; scheduleSave(ctx); } // 上次中途关页留下的残标记
     if (s.enabled && data) {
         const res = verifyAll(ctx);                       // 整本核对,只此一次
@@ -214,8 +234,8 @@ function onSettingsChanged() {
     const enabled = !!getSettings(ctx).enabled;
     ensureFab();
     syncLitBar();
-    if (enabled && wasEnabled === false && peekData(ctx)) {
-        // 关闭期间的编辑、删楼都没有核对过:重新启用时整本核对一次
+    if (enabled && wasEnabled === false && peekData(ctx) && !looksUnread(ctx, peekData(ctx))) {
+        // 关闭期间的编辑、删楼都没有核对过:重新启用时整本核对一次(聊天看起来没读出来时不核对,理由见 looksUnread)
         beginEvent(ctx);
         const res = verifyAll(ctx);
         if (res.changed) handleVerify(ctx, res, '关闭期间有楼层被改动');

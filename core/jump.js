@@ -1,6 +1,6 @@
 // 跳到某一楼,以及跳走之后的「回到最新」按钮。
 // 跳转本身交给酒馆自带的 /chat-jump(它会把没加载的楼补加载出来、滚过去、闪高亮),这里不另写加载逻辑;
-// 本模块只管:事先判断楼层在不在、加载期间的小提示、跳到之后尽力对准某段文字、回到最新。
+// 本模块只管:事先判断楼层在不在、加载期间的小提示、跳到之后尽力对准某段文字(停下后再核对一次)、回到最新。
 // 状态全在内存里,提示条和按钮都挂在 document.body 上(面板此时已经收起,悬浮球也可能被关掉)。
 
 import { ICON_LATEST } from '../ui/icons.js';
@@ -83,12 +83,12 @@ function isVisible(el, stop) {
 }
 
 /**
- * 在那一楼渲染出来的正文里找含指定文字的文本节点,返回把它放到屏幕中间的滚动位置;找不到返回 null。
+ * 在那一楼渲染出来的正文里找含指定文字的文本节点,返回它在屏幕上的矩形;找不到返回 null。
  * finds 按顺序试(先长的核心部分,再只找命中词)。页面上是美化或译文之后的样子,对不上是正常的。
  */
-function findTop(box, index, finds) {
+function findRect(index, finds) {
     const root = mesEl(index)?.querySelector('.mes_text');
-    if (!root || !box) return null;
+    if (!root) return null;
     for (const raw of finds) {
         const needle = String(raw || '').toLowerCase();
         if (!needle) continue;
@@ -101,10 +101,96 @@ function findTop(box, index, finds) {
             let rect = null;
             try { const r = document.createRange(); r.setStart(node, at); r.setEnd(node, Math.min(node.nodeValue.length, at + needle.length)); rect = r.getBoundingClientRect(); } catch { rect = null; }
             if (!rect || (!rect.width && !rect.height)) rect = el.getBoundingClientRect();
-            return Math.max(0, topOf(box, rect) - (box.clientHeight - rect.height) / 2);
+            return rect;
         }
     }
     return null;
+}
+
+/** 把命中的那段文字放到屏幕中间的滚动位置;找不到返回 null。 */
+function findTop(box, index, finds) {
+    if (!box) return null;
+    const rect = findRect(index, finds);
+    return rect ? Math.max(0, topOf(box, rect) - (box.clientHeight - rect.height) / 2) : null;
+}
+
+// ── 落地后的核对 ──
+// 跳转按出发时的楼层高度算好落点,但滚动途中别的东西(离屏楼层的估计高度醒来、图片晚加载、折叠块、译文插进来)
+// 会让上方楼层变高变矮,停下来时目标就偏了。所以等滚动停下,看一眼目标在不在该在的地方,不在就按现在的高度重算、直接定位。
+const SETTLE_QUIET = 200;  // 连续这么久没有滚动事件算停下
+const SETTLE_MAX = 3000;   // 每一轮最多等这么久
+const MAX_RETRY = 3;       // 最多重新定位几次
+const USER_EVENTS = ['wheel', 'touchstart', 'keydown', 'pointerdown'];
+let cancelWait = null;     // 切换聊天时提前结束正在进行的等待
+
+/**
+ * 等聊天区的滚动停下来:连续 SETTLE_QUIET 毫秒没有 scroll 事件算停(滚动根本没发生时,从开始等算起)。
+ * 返回 'settled' / 'user'(用户自己动了)/ 'cancel'(切了聊天)。
+ * 不拿 scrollend 当「停了」:它在滚动刚到位时就来,楼层醒来变高往往还在这之后,用它会把这段缓冲省掉。
+ */
+function waitSettle(box) {
+    return new Promise((resolve) => {
+        let quiet = null, cap = null, done = false;
+        const finish = (why) => {
+            if (done) return;
+            done = true;
+            clearTimeout(quiet); clearTimeout(cap);
+            box.removeEventListener('scroll', onScroll);
+            for (const t of USER_EVENTS) document.removeEventListener(t, onUser, true);
+            if (cancelWait === cancelMe) cancelWait = null;
+            resolve(why);
+        };
+        const onScroll = () => { clearTimeout(quiet); quiet = setTimeout(() => finish('settled'), SETTLE_QUIET); };
+        const onUser = () => finish('user');
+        const cancelMe = () => finish('cancel');
+        box.addEventListener('scroll', onScroll, { passive: true });
+        // 聊天区在页面里:挂在 document 的捕获阶段,聊天区和页面上的操作都能听到
+        for (const t of USER_EVENTS) document.addEventListener(t, onUser, { capture: true, passive: true });
+        cancelWait = cancelMe;
+        onScroll();
+        cap = setTimeout(() => finish('settled'), SETTLE_MAX); // 一直在滚也不会无限等
+    });
+}
+
+/**
+ * 现在的落点对不对:命中文字要在聊天区可视范围内,且离可视区中线不超过可视高度的三分之一;
+ * 没有文字可对时,楼顶在可视区内即可。返回 { ok, top }:不对时 top 是按现在的高度重算出的滚动位置(算不出为 null)。
+ */
+function checkLanding(box, index, finds) {
+    const br = box.getBoundingClientRect();
+    const vTop = br.top, vH = box.clientHeight, vBottom = vTop + vH;
+    const rect = finds.length ? findRect(index, finds) : null;
+    if (rect) {
+        const mid = (rect.top + rect.bottom) / 2;
+        const ok = rect.top >= vTop && rect.bottom <= vBottom && Math.abs(mid - (vTop + vH / 2)) <= vH / 3;
+        return { ok, top: ok ? null : Math.max(0, topOf(box, rect) - (vH - rect.height) / 2) };
+    }
+    const el = mesEl(index);
+    if (!el) return { ok: true, top: null }; // 楼已不在页面上:没有可对的,不动
+    const r = el.getBoundingClientRect();
+    const ok = r.top >= vTop && r.top <= vBottom;
+    return { ok, top: ok ? null : topOf(box, r) };
+}
+
+/**
+ * 等停下 → 核对 → 不对就直接定位再等,最多 MAX_RETRY 次。用户动了、切了聊天就立刻放弃。
+ * 要去的位置和现在只差 1 像素以内(比如目标在最底下,滚不到正中间)时没有可改的,算结束。
+ */
+async function settleAndVerify(box, index, finds, mine) {
+    for (let tries = 0; ; tries++) {
+        const why = await waitSettle(box);
+        if (why !== 'settled' || mine !== gen) return;
+        const res = checkLanding(box, index, finds);
+        if (res.ok || res.top === null) return;
+        const max = Math.max(0, box.scrollHeight - box.clientHeight);
+        const want = Math.min(Math.max(0, res.top), max);
+        if (Math.abs(want - box.scrollTop) <= 1) return;
+        if (tries >= MAX_RETRY) {
+            console.info(`[Mnemosyne] 跳到第 ${index + 1} 楼后重新定位了 ${MAX_RETRY} 次仍没对准,停在这里`);
+            return;
+        }
+        box.scrollTo({ top: want, behavior: 'auto' }); // 直接定位:平滑滚动途中高度可能再变
+    }
 }
 
 /**
@@ -131,17 +217,21 @@ export async function jumpToFloor(ctx, index, opts = {}) {
             console.warn('[Mnemosyne] 跳转指令执行失败', err);
             return { ok: false, reason: 'unsupported', total };
         }
+        hideTip(); // 楼已经加载出来了;下面等滚动停下、核对落点期间不必再挂着「正在加载」
         if (mine !== gen) return { ok: true, total }; // 中途切了聊天:不再动页面
         const box = chatBox();
-        let dest = null;
+        const finds = (Array.isArray(opts.find) ? opts.find : [opts.find]).filter(x => typeof x === 'string' && x.trim());
+        let dest = null, aimed = false; // aimed:找到了文字、按文字定位(核对时也按文字);否则按楼顶
         try {
-            const finds = (Array.isArray(opts.find) ? opts.find : [opts.find]).filter(x => typeof x === 'string' && x.trim());
             const top = finds.length ? findTop(box, index, finds) : null;
-            if (top !== null) { box.scrollTo({ top, behavior: 'smooth' }); dest = top; } else {
+            if (top !== null) { box.scrollTo({ top, behavior: 'smooth' }); dest = top; aimed = true; } else {
                 const el = mesEl(index);
                 if (el && box) dest = topOf(box, el.getBoundingClientRect());
             }
-        } catch { dest = null; } // 定位是尽力而为:出错就停在酒馆滚到的楼顶
+            // 等滚动停下再核对一次;核对过的话按最终停下的位置摆按钮(放弃核对时就是当时的位置)
+            if (box) { await settleAndVerify(box, index, aimed ? finds : [], mine); dest = box.scrollTop; }
+        } catch { dest = null; } // 定位是尽力而为:出错就停在当时的位置
+        if (mine !== gen) return { ok: true, total }; // 等待途中切了聊天:不再摆按钮
         try { showLatest(box, dest); } catch (err) { console.warn('[Mnemosyne] 「回到最新」按钮没能显示', err); }
         return { ok: true, total };
     } finally {
@@ -153,6 +243,8 @@ export async function jumpToFloor(ctx, index, opts = {}) {
 /** 切换聊天:撤掉「回到最新」和它的监听、撤掉加载提示。 */
 export function resetJump() {
     gen++;
+    cancelWait?.(); // 还在等滚动停下的那次跳转:立刻结束,让它放开
+
     hideTip();
     removeLatest();
 }
