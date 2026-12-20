@@ -12,6 +12,8 @@
 }
 #mnemosyne-fab:active { opacity: 1; }
 #mnemosyne-fab svg { width: 22px; height: 22px; pointer-events: none; }
+/* 被收纳方收进去时不画自己的球(fixed 定位,本来就不占位;位置记忆只在拖完时写,不受影响) */
+#mnemosyne-fab.mn-docked { visibility: hidden; pointer-events: none; }
 
 /* 角标:有记录失败或折叠失败时亮。纯色小圆点,颜色与面板的 danger 色一致(日间 / 夜间各一个);描边用来和球身分开。 */
 #mnemosyne-fab.mn-alert::after {

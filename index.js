@@ -18,7 +18,7 @@ import { ICON_MENU, ICON_CLOSE } from './ui/icons.js';
 import { openThreads, setThreadLit } from './core/threads.js';
 
 // 自报家门:排查「更新了却在跑旧码」时,控制台比对版本号即知真伪。
-export const MNEMO_VERSION = '0.9.1';
+export const MNEMO_VERSION = '0.9.2';
 globalThis.__MNEMO_VERSION = MNEMO_VERSION;
 console.info(`[Mnemosyne] v${MNEMO_VERSION} 已加载`);
 
@@ -147,11 +147,39 @@ function onGenStart(type, params, dryRun) {
 function onGenEnd() { setGenerating(false); kick(getCtx()); }
 
 // ── 悬浮球 ──
+// 悬浮球登记处(与其他插件共用的页面级约定,各自内联):报到后,收纳方把 hub.active 置真时不画自己的球。
+// 没有收纳方时 active 一直是假,下面这几行不改变任何表现。
+const fabHub = (globalThis.__stFabDock ??= { v: 1, entries: new Map(), active: false });
+const FAB_HUB_ID = 'mnemosyne';
+const fabHubChanged = () => document.dispatchEvent(new CustomEvent('stfabdock:change'));
+let fabAlertOn = false;
+/** 角标现在的颜色:与 style.css 里 .mn-alert::after 的日 / 夜两个色一致 */
+function fabDotColor(theme) {
+    const night = theme === 'night' || (theme !== 'day' && window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+    return night ? '#F29AAE' : '#A24B5A';
+}
+function syncFabHub(show, theme) {
+    const had = fabHub.entries.get(FAB_HUB_ID);
+    if (!show) {
+        if (had) { fabHub.entries.delete(FAB_HUB_ID); fabHubChanged(); }
+        return;
+    }
+    const dotColor = fabDotColor(theme);
+    if (had && had.alert === fabAlertOn && had.dotColor === dotColor) return;
+    fabHub.entries.set(FAB_HUB_ID, {
+        id: FAB_HUB_ID, name: 'Mnemosyne', label: '记忆', icon: ICON_MENU, dotColor,
+        open: () => panel.toggle(), alert: fabAlertOn,
+    });
+    fabHubChanged();
+}
+const syncFabDocked = () => fab?.classList.toggle('mn-docked', fabHub.active === true);
+document.addEventListener('stfabdock:active', syncFabDocked);
+
 function ensureFab() {
     const ctx = getCtx();
     const s = getSettings(ctx);
-    if (!s.showFab) { fab?.remove(); fab = null; return; }
-    if (fab) { fab.dataset.theme = s.theme; return; }
+    if (!s.showFab) { fab?.remove(); fab = null; syncFabHub(false); return; }
+    if (fab) { fab.dataset.theme = s.theme; syncFabHub(true, s.theme); return; }
     fab = document.createElement('div');
     fab.id = 'mnemosyne-fab';
     fab.dataset.theme = s.theme; // 角标的颜色按日夜主题定(auto 时由 style.css 的媒体查询决定)
@@ -159,7 +187,10 @@ function ensureFab() {
     fab.innerHTML = ICON_MENU;
     syncFabAlert();
     if (Number.isFinite(s.fabTop)) fab.style.top = s.fabTop + 'px';
+    syncFabDocked();
     document.body.appendChild(fab);
+    syncFabHub(true, s.theme);
+    syncFabDocked(); // 报到后收纳方可能当场把 active 置真
     let drag = null;
     fab.addEventListener('pointerdown', (e) => { drag = { y: e.clientY, top: fab.offsetTop, moved: false }; fab.setPointerCapture(e.pointerId); });
     fab.addEventListener('pointermove', (e) => {
@@ -181,7 +212,9 @@ function ensureFab() {
 function syncFabAlert() {
     let pending = false;
     try { pending = alertsOf(peekData(getCtx())).length > 0; } catch { /* 取不到聊天时当没有 */ }
-    fab?.classList.toggle('mn-alert', !!(status.error || status.foldError || pending));
+    fabAlertOn = !!(status.error || status.foldError || pending);
+    fab?.classList.toggle('mn-alert', fabAlertOn);
+    if (fab) { try { syncFabHub(true, getSettings(getCtx()).theme); } catch { /* 取不到设置时下次再同步 */ } }
 }
 
 // ── 点亮中的线:输入框上方的一条细栏 ──
