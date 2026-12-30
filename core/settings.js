@@ -5,7 +5,7 @@ export const SETTINGS_KEY = 'mnemosyne';
 export const DEFAULT_SETTINGS = {
     enabled: true,
     autoRecord: false,       // 默认关:装上后不会擅自在每个聊天里花 token、隐藏楼层,用户在首页打开
-    reserve: 5,              // 保留最近 N 层原文
+    reserve: 5,              // 保留最近 N 层原文,最少 1
     foldThreshold: 4000,     // 未折叠札记 token 合计超过即折叠
     batchMaxRounds: 12,      // 补建每批轮数上限
     batchBudgetRatio: 0.4,   // 补建每批 token 预算 = maxContext * ratio
@@ -49,6 +49,8 @@ export function getSettings(ctx) {
         if (cur.customApi[k] === undefined) cur.customApi[k] = DEFAULT_SETTINGS.customApi[k];
     }
     if (!cur.presetLang || typeof cur.presetLang !== 'object' || Array.isArray(cur.presetLang)) cur.presetLang = {};
+    // 最少保留 1 层:最后一楼也被隐藏的话,酒馆 1.20 起不能对它点「继续」。旧版本存下的 0 和非法值按 1 处理
+    if (!(Number(cur.reserve) >= 1)) cur.reserve = 1;
     return cur;
 }
 

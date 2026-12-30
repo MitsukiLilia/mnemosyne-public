@@ -26,7 +26,7 @@ function warnOnce(prev, next, title) {
 
 export function setError(err) {
     const prev = status.error;
-    status.error = err ? { ts: Date.now(), msg: msgOf(err), truncated: !!err?.truncated } : null;
+    status.error = err ? { ts: Date.now(), msg: msgOf(err), truncated: err?.truncated === 'maybe' ? 'maybe' : !!err?.truncated } : null;
     warnOnce(prev, status.error, 'Mnemosyne:记录失败');
     emitChange();
 }
@@ -34,7 +34,7 @@ export function setError(err) {
 /** 折叠失败;paused = 已连续失败到自动折叠暂停。传 null 清掉。 */
 export function setFoldError(err, paused = false) {
     const prev = status.foldError;
-    status.foldError = err ? { ts: Date.now(), msg: msgOf(err), truncated: !!err?.truncated, paused: !!paused } : null;
+    status.foldError = err ? { ts: Date.now(), msg: msgOf(err), truncated: err?.truncated === 'maybe' ? 'maybe' : !!err?.truncated, paused: !!paused } : null;
     warnOnce(prev, status.foldError, 'Mnemosyne:长期记忆折叠失败');
     emitChange();
 }

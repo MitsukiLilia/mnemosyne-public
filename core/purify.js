@@ -27,6 +27,9 @@ export async function ensureRegexEngine() {
     return regexEngine;
 }
 
+// 前后缀不分大小写(酒馆 1.20 起官方的自动解析也是这样):模型偶尔把 <think> 写成 <Think>。
+const indexOfIgnoreCase = (text, needle) => text.search(new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'));
+
 // 前缀常被写进 assistant prefill、不出现在消息体里:只要后缀在前半段出现,就把它之前的整段当思维链切掉。
 function stripReasoning(ctx, text) {
     const r = ctx.powerUserSettings?.reasoning;
@@ -34,9 +37,9 @@ function stripReasoning(ctx, text) {
     const pre = String(r.prefix || '').trim();
     const suf = String(r.suffix || '').trim();
     if (!suf) return text;
-    const end = text.indexOf(suf);
+    const end = indexOfIgnoreCase(text, suf);
     if (end === -1) return text;
-    const start = pre ? text.indexOf(pre) : -1;
+    const start = pre ? indexOfIgnoreCase(text, pre) : -1;
     if (start !== -1 && start < end) return text.slice(0, start) + text.slice(end + suf.length);
     if (end < text.length / 2) return text.slice(end + suf.length);
     return text;

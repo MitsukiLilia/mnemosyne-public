@@ -24,6 +24,14 @@ function truncatedError() {
     err.truncated = true;
     return err;
 }
+// 服务商没说停在哪(走酒馆连接时拿不到 finish_reason),只是 JSON 没写完:可能是额度用完,也可能是模型自己把格式写坏了(比如字符串里的引号没转义)。
+// 两种分不出来,所以话不说死;truncated 记成 'maybe',首页的提示跟着换说法。
+const BROKEN_JSON_MSG = '模型输出的 JSON 没有写完整:可能是被单次输出上限截断,也可能是模型自己把格式写坏了。先再试一次;反复出现再到「设置 → 生成模型」调高单次输出上限';
+function brokenJsonError() {
+    const err = new Error(BROKEN_JSON_MSG);
+    err.truncated = 'maybe';
+    return err;
+}
 
 /**
  * 解析失败的输出是不是「写到一半被截断」:从第一个 { 起扫一遍,跳过字符串字面量(处理转义),
@@ -127,7 +135,7 @@ function parseSseText(text) {
     return { out, finish };
 }
 
-async function callCustomApi(customApi, systemPrompt, userContent, maxTokens) {
+async function callCustomApi(customApi, systemPrompt, userContent, maxTokens, meta) {
     const res = await fetch(buildChatEndpoint(customApi.baseUrl), {
         method: 'POST',
         headers: {
@@ -147,11 +155,13 @@ async function callCustomApi(customApi, systemPrompt, userContent, maxTokens) {
     if (text.trimStart().startsWith('data:')) {
         const sse = parseSseText(text);
         if (sse.finish === 'length') throw truncatedError();
+        if (meta && sse.finish) meta.finish = sse.finish;
         return sse.out;
     }
     let data;
     try { data = JSON.parse(text); } catch { throw new Error('独立 API 返回了无法解析的响应'); }
     if (data?.choices?.[0]?.finish_reason === 'length') throw truncatedError();
+    if (meta && data?.choices?.[0]?.finish_reason) meta.finish = data.choices[0].finish_reason;
     return data?.choices?.[0]?.message?.content ?? '';
 }
 
@@ -191,15 +201,46 @@ export async function callLLM(ctx, systemPrompt, userContent, opts = {}) {
     }
 }
 
-async function sendOnce(ctx, systemPrompt, userContent, { profileId, customApi }, maxTokens) {
+/**
+ * 设置里选的连接配置现在能不能拿来单独发请求。
+ * missing:配置已经被删掉(设置页这时显示的是「跟随酒馆当前连接」,所以照它说的走当前连接);
+ * excluded:酒馆 1.20 起可以在配置里排除「自定义连接」,这样的配置官方不让后台请求用。
+ * 查不到配置列表时返回 ok,原样交给官方。
+ */
+export function profileState(ctx, profileId) {
+    if (!profileId) return 'none';
+    const list = ctx.extensionSettings?.connectionManager?.profiles;
+    if (!Array.isArray(list)) return 'ok';
+    const profile = list.find(p => p?.id === profileId);
+    if (!profile) return 'missing';
+    return profile['custom-connection']?.excluded === true ? 'excluded' : 'ok';
+}
+export const PROFILE_EXCLUDED_MESSAGE = '这份连接配置排除了「自定义连接」,没法单独用它发请求。请到「设置 → 生成模型」换一份配置,或在酒馆的连接配置里把自定义连接勾回去';
+
+// 走连接配置失败时,酒馆把一切原因包成一句「API request failed」,真正的原因(Bad Request、Forbidden、状态码)在 cause 里。
+// 这里把它带出来:首页能看到原因,400 也才认得出来(降一级重发、按内容被拦拆批都靠这句话)。
+function unwrapProfileError(err) {
+    const msg = String(err?.message || '');
+    if (!/^API request failed/.test(msg)) return err;
+    const why = String(err?.cause?.message || '').trim() || msg.replace(/^API request failed:?\s*/, '').trim();
+    return new Error(why ? `请求失败:${why}` : '请求失败,酒馆没有给出原因', { cause: err });
+}
+
+async function sendOnce(ctx, systemPrompt, userContent, { profileId, customApi, meta }, maxTokens) {
     if (customApi?.enabled && customApi.baseUrl && customApi.model) {
-        return await callCustomApi(customApi, systemPrompt, userContent, maxTokens);
+        return await callCustomApi(customApi, systemPrompt, userContent, maxTokens, meta);
     }
-    if (profileId && ctx.ConnectionManagerRequestService) {
+    const state = profileState(ctx, profileId);
+    if (state === 'excluded') throw new Error(PROFILE_EXCLUDED_MESSAGE);
+    if (state === 'ok' && ctx.ConnectionManagerRequestService) {
         const messages = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }];
-        const constructed = ctx.ConnectionManagerRequestService.constructPrompt(messages, profileId);
-        const result = await ctx.ConnectionManagerRequestService.sendRequest(profileId, constructed, maxTokens);
-        return result?.content ?? '';
+        try {
+            const constructed = ctx.ConnectionManagerRequestService.constructPrompt(messages, profileId);
+            const result = await ctx.ConnectionManagerRequestService.sendRequest(profileId, constructed, maxTokens);
+            return result?.content ?? '';
+        } catch (err) {
+            throw unwrapProfileError(err);
+        }
     }
     const ev = ctx.eventTypes?.CHAT_COMPLETION_PROMPT_READY ?? ctx.event_types?.CHAT_COMPLETION_PROMPT_READY;
     let guard = null;
@@ -217,16 +258,18 @@ async function sendOnce(ctx, systemPrompt, userContent, { profileId, customApi }
 
 /**
  * 取 JSON:解析失败才重试一次;调用本身失败(网络/鉴权)直接抛,不轰炸。
- * 解析失败是因为输出被截断时不重试:同样的请求再发一遍只会断在同一个地方,白花一次大请求。
+ * 解析失败是因为输出没写完时不重试:要是被上限截断的,同样的请求再发一遍只会断在同一个地方,白花一次大请求。
+ * 例外:独立 API 明说了是正常停下(finish_reason 不是 length)的,那就不是截断,是模型把格式写坏了,照常重试一次。
  */
 export async function generateJson(ctx, systemPrompt, userContent, opts) {
     // 关键词别名只给札记提示词和折叠合并提示词(opts.alias = 'capsule' | 'fold'),放在语言说明之后
     const sys = systemPrompt + langNote(opts?.lang) + aliasNote(opts?.alias, opts?.inputLang);
     for (let i = 0; i < 2; i++) {
-        const raw = await callLLM(ctx, sys, userContent, opts);
+        const meta = {};
+        const raw = await callLLM(ctx, sys, userContent, { ...opts, meta });
         const parsed = parseLenientJson(raw);
         if (parsed) return parsed;
-        if (looksTruncatedJson(raw)) throw truncatedError();
+        if (!meta.finish && looksTruncatedJson(raw)) throw brokenJsonError();
     }
     throw new Error('模型返回的内容无法解析成 JSON');
 }

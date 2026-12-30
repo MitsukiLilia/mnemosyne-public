@@ -325,7 +325,7 @@ const dateMark = (date, same) => (date ? `〔${date}${same ? `·${DATE_SAME_DAY}
 
 export function buildInjection(ctx, settings) {
     const data = peekData(ctx);
-    if (!data) return '';
+    if (!data) { injectStats.last = null; return ''; } // 这个聊天没有记忆:别让首页留着上一个聊天的数字
     const mem = data.memory;
     const facts = factsOf(data);
     const factsText = factsBlockText(facts);
@@ -369,7 +369,7 @@ export function buildInjection(ctx, settings) {
     };
     const secSum = Object.values(secTok).reduce((a, b) => a + b, 0);
     let recall = Number(settings.recallMax) > 0 ? recallLines(ctx, data, settings, selectRecall(data, settings.recallMax, getParts, () => latestUserText(ctx, Number(settings.anchorRecentFloors) || 8))) : [];
-    if (!secSum && !factsTok && !th && !anchors.length && !caps.length && !recall.length) return '';
+    if (!secSum && !factsTok && !th && !anchors.length && !caps.length && !recall.length) { injectStats.last = null; return ''; }
 
     const budget = Math.floor(maxContextSize(ctx) * Math.max(0.01, Number(settings.injectBudgetRatio) || 0.25));
     const aTok = anchors.map(a => lineOf(a).tok);

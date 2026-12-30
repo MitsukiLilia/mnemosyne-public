@@ -198,7 +198,7 @@ function makeCtx() {
         saveSettingsDebounced() {}, saveMetadataDebounced() { counters.saves++; },
         setExtensionPrompt(key, value, position, depth, scan, role) { ext.last = { key, value, position, depth, scan, role }; ext.calls++; },
         getTokenCountAsync: async (t) => estTok(t), generateRaw,
-        ConnectionManagerRequestService: undefined,
+        ConnectionManagerRequestService: world.cmrs,
         getPresetManager: () => ({ getSelectedPresetName: () => world.presetName }),
         macros: { register(name, opts) { macroReg[name] = opts; } },
         executeSlashCommandsWithOptions: world.slash, SlashCommandParser: world.parser, powerUserSettings: world.power,
@@ -262,7 +262,7 @@ async function resetWorld(opts = {}) {
         chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '', tidyExtra: null,
         maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null, capsExtra: null, conflictsFn: null, systems: [], prompts: [] });
     fx.calls = { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0 }; fx.seen = new Map(); fx.llmMs = 0;
-    world.presetName = ''; world.slash = undefined; world.parser = undefined; world.power = undefined; toasts.length = 0; llmMod.outputFallback.from = null;
+    world.presetName = ''; world.slash = undefined; world.parser = undefined; world.power = undefined; world.cmrs = undefined; delete extensionSettings.connectionManager; toasts.length = 0; llmMod.outputFallback.from = null;
     S({ foldThreshold: 1e9, autoRecord: true, ...opts }); // 插件默认关自动记录(装上不擅自花 token);断言按「已开启」写,这里显式打开
     floorSeq = 0;
     await eventSource.emit(eventTypes.CHAT_CHANGED, 'chat-' + Math.random());
@@ -717,6 +717,7 @@ T('T10 札记解析 points:容错', async () => {
     eq('T10.2 台词空白规整', good.points[1].t, '逐字 台词');
     check('T10.3 t 截到 120,key 截到 60(v0.6.0 由 40 放宽)', good.points[2].t.length === 120 && good.points[2].key.length === 60);
     check('T10.4 缺 key 给空串', good.points[1].key === '');
+    eq('T10.3b 台词的 t 单独放宽到 300', n({ capsules: [{ rounds: [1], title: 'a', text: 'x', points: [{ k: '台词', t: '甲:「' + '话'.repeat(400) }] }] }, 1, 5)[0].points[0].t.length, 300);
     const bad = [undefined, 'abc', {}, 42, [1, 2]].map(pts => n({ capsules: [{ rounds: [1], title: 't', text: 'x', points: pts }] }, 1, 5));
     check('T10.5 points 缺失/格式不对:札记仍在,points 为空数组', bad.every(r => r.length === 1 && Array.isArray(r[0].points) && r[0].points.length === 0));
     const many = n({ capsules: [{ rounds: [1], title: 't', text: 'x', points: Array.from({ length: 9 }, (_, i) => ({ k: '物品', t: '物' + i, key: '' })) }] }, 1, 2);
@@ -2217,13 +2218,13 @@ T('T35 截断:不重试、报错带 truncated、归为 hard', async () => {
     let err = null;
     try { await llmMod.generateJson(ctxNow(), '你是剧情记录员', '【第1轮】\n甲:到了', opts()); } catch (e) { err = e; }
     eq('T35.1 截断只发 1 次请求(不重试)', fx.calls.batch, 1);
-    check('T35.2 报错带 truncated,文字指向单次输出上限', err?.truncated === true && err.message.includes('输出被截断') && err.message.includes('单次输出上限'), err?.message);
+    check('T35.2 走酒馆连接、JSON 没写完:truncated 记成 maybe,话不说死(可能截断,也可能格式写坏),仍提到单次输出上限', err?.truncated === 'maybe' && err.message.includes('没有写完整') && err.message.includes('也可能是模型自己把格式写坏了') && err.message.includes('单次输出上限') && !err.message.includes('输出被截断'), err?.message);
     eq('T35.3 截断报错归为 hard(不拆批、不当空回复重试)', recorder.classifyError(err), 'hard');
     // 走完整的补建:整批只发 1 次,首页的记录失败带 truncated
     fx.calls.batch = 0;
     const r = await backfillAll();
     check('T35.4 补建遇到截断:停下、只发 1 次、不拆批', r.outcome === 'failed' && fx.calls.batch === 1 && data().capsules.length === 0, `${r.outcome} batch=${fx.calls.batch}`);
-    check('T35.5 status.error 带 truncated', status.error?.truncated === true && status.error.msg.includes('输出被截断'), JSON.stringify(status.error));
+    check('T35.5 status.error 带 truncated = maybe', status.error?.truncated === 'maybe' && status.error.msg.includes('没有写完整'), JSON.stringify(status.error));
     // 空串不算截断:照旧重试一次,再失败报「无法解析」
     fx.batchRaw = ''; fx.calls.batch = 0; err = null;
     try { await llmMod.generateJson(ctxNow(), '你是剧情记录员', '【第1轮】\n甲:到了', opts()); } catch (e) { err = e; }
@@ -2254,6 +2255,11 @@ T('T35 截断:不重试、报错带 truncated、归为 hard', async () => {
         reply.body = JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] });
         const good = await llmMod.generateJson(ctxNow(), 'sys', 'user', o);
         check('T35.9 独立 API 正常结束:照常解析', good.ok === true);
+        // 独立 API 明说了是正常停下,JSON 却没写完:不是截断,是模型写坏了,照常重试一次,不提输出上限
+        reply.body = JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '{"capsules":[{"rounds":[1],"text":"甲说:"走吧' } }] });
+        posts = 0; err = null;
+        try { await llmMod.generateJson(ctxNow(), 'sys', 'user', o); } catch (e) { err = e; }
+        check('T35.10 独立 API finish_reason=stop 的坏 JSON:重试一次,报「无法解析」,不带 truncated', posts === 2 && !err?.truncated && err.message.includes('无法解析'), `posts=${posts} ${err?.message}`);
     } finally { window.fetch = realFetch; }
 });
 
@@ -2354,7 +2360,7 @@ T('T38 折叠失败:不打断记录、连续 2 次暂停、报错单独存', asy
     // 折叠请求被截断:不重试,报错带 truncated
     fx.mergeFail = false; fx.mergeRaw = '{"prelude":"草稿:甲把怀表交给了乙。","people":"甲:同行","timeline":[{"t":"到站"},{"t":';
     threw = false; try { await recorder.foldNowExclusive(ctxNow()); } catch { threw = true; }
-    check('T38.14 折叠输出被截断:只发 1 次,foldError 带 truncated', threw && fx.calls.merge === 7 && status.foldError.truncated === true && status.foldError.msg.includes('输出被截断'), `merge=${fx.calls.merge} ${JSON.stringify(status.foldError)}`);
+    check('T38.14 折叠输出没写完:只发 1 次,foldError 带 truncated = maybe', threw && fx.calls.merge === 7 && status.foldError.truncated === 'maybe' && status.foldError.msg.includes('没有写完整'), `merge=${fx.calls.merge} ${JSON.stringify(status.foldError)}`);
     check('T38.14b 报错文字变了:再弹一次', toasts.filter(t => t.title.includes('折叠失败')).length === 2, JSON.stringify(toasts));
     // 记录失败与折叠失败互不清除
     fx.mergeRaw = null; fx.batchFail = true;
@@ -4589,6 +4595,77 @@ T('T93 旧数据(没有 gap、没有 due)照常读,行为和 v0.8.0 一致', asy
     api.panel.open('threads'); api.panel.renderNow();
     check('T93.4 伏笔页:日期照写、没有括号,没有约期、没有「自动带上」标记', !sroot().querySelector('[data-action="th-soon"]') && !sroot().querySelector('.mn-th-due') && [...sroot().querySelectorAll('.mn-th-date')].every(x => !x.textContent.includes('（')));
     api.panel.close();
+});
+
+// ── v0.9.3:连接配置被删/排除了自定义连接、带出失败原因、没有记忆时清注入统计 ──
+
+T('T94 连接配置:被删退回当前连接、排除自定义连接报中文、失败原因带出来、400 照样降级', async () => {
+    await resetWorld({ reserve: 3 }); S({ autoRecord: false });
+    const sent = [];
+    let failWith = null;
+    world.cmrs = {
+        constructPrompt: (messages) => messages,
+        sendRequest: async (id, prompt, max) => { sent.push({ id, max }); const e = failWith?.(max); if (e) throw e; return { content: '走了配置' }; },
+        getSupportedProfiles: () => extensionSettings.connectionManager.profiles,
+    };
+    extensionSettings.connectionManager = { profiles: [{ id: 'p-ok', name: '好的' }, { id: 'p-ex', name: '排除的', 'custom-connection': { excluded: true } }, { id: 'p-ex2', name: '另一份排除的', 'custom-connection': { excluded: true } }] };
+    const call = (profileId) => llmMod.callLLM(ctxNow(), 'sys', 'user', { ...llmMod.llmOptsFrom(ctxNow(), S({})), profileId });
+    eq('T94.1 状态判断', ['', 'p-ok', 'p-gone', 'p-ex'].map(id => llmMod.profileState(ctxNow(), id)).join(), 'none,ok,missing,excluded');
+    eq('T94.2 配置还在:走配置', [await call('p-ok'), sent.length, fx.maxSeen.length].join(), '走了配置,1,0');
+    sent.length = 0;
+    await call('p-gone');
+    eq('T94.3 配置已被删:不报错,退回酒馆当前连接', [sent.length, fx.maxSeen.length].join(), '0,1');
+    let err = null; fx.maxSeen = [];
+    try { await call('p-ex'); } catch (e) { err = e; }
+    check('T94.4 排除了自定义连接:不发请求,报看得懂的中文', sent.length === 0 && fx.maxSeen.length === 0 && err?.message === llmMod.PROFILE_EXCLUDED_MESSAGE && /排除了「自定义连接」/.test(err.message), err?.message);
+    // 酒馆把原因包在 cause 里
+    failWith = () => new Error('API request failed', { cause: new Error('Forbidden') });
+    err = null; try { await call('p-ok'); } catch (e) { err = e; }
+    check('T94.5 失败原因带出来', err?.message === '请求失败:Forbidden' && recorder.classifyError(err) === 'hard', err?.message);
+    failWith = () => new Error('API request failed: Got response status 502', { cause: new Error('Got response status 502') });
+    err = null; try { await call('p-ok'); } catch (e) { err = e; }
+    eq('T94.5b 酒馆已经带了原因的不重复', err?.message, '请求失败:Got response status 502');
+    failWith = () => new Error('API request failed');
+    err = null; try { await call('p-ok'); } catch (e) { err = e; }
+    eq('T94.5c 酒馆什么都没给', err?.message, '请求失败,酒馆没有给出原因');
+    // 400:走配置也降到 16384 重发
+    failWith = (max) => (max > 16384 ? new Error('API request failed', { cause: new Error('Bad Request') }) : null);
+    sent.length = 0; status.notices.length = 0;
+    const out = await call('p-ok');
+    check('T94.6 走配置遇到 400:降到 16384 重发一次并提示', out === '走了配置' && sent.map(x => x.max).join() === '65500,16384' && status.notices.length === 1, sent.map(x => x.max).join());
+    llmMod.outputFallback.from = null;
+    failWith = () => new Error('API request failed', { cause: new Error('Bad Request') });
+    err = null; try { await call('p-ok'); } catch (e) { err = e; }
+    eq('T94.6b 重发仍 400:归为 block(和走当前连接时一样)', recorder.classifyError(err), 'block');
+    failWith = null;
+    // 设置页的列表
+    const sr = document.getElementById('mnemosyne-host').shadowRoot;
+    S({ profileId: '' });
+    api.panel.open('settings');
+    const names = () => [...sr.querySelectorAll('select[data-set="profileId"] option')].map(o => o.textContent).join('|');
+    eq('T94.7 列表里不列排除了自定义连接的配置', names(), '跟随酒馆当前连接|好的');
+    S({ profileId: 'p-ex' });
+    api.panel.close?.(); api.panel.open('settings');
+    eq('T94.8 已经选着的留着并标明,别的排除项仍不列', names(), '跟随酒馆当前连接|好的|排除的(排除了自定义连接,不能用)');
+    S({ profileId: '' });
+});
+
+T('T95 没有记忆的聊天:首页不留上一个聊天的注入数字', async () => {
+    await resetWorld({ reserve: 3 });
+    await speak(1); await speak(2); await speak(3);
+    inject.refreshInject(ctxNow());
+    check('T95.0 前置:有札记的聊天有注入统计', data().capsules.length >= 1 && inject.injectStats.last?.tokens > 0, JSON.stringify(inject.injectStats.last)?.slice(0, 120));
+    // 换到一个没有记忆的聊天
+    chat.length = 0; chatMetadata = {};
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'empty-' + Math.random());
+    inject.refreshInject(ctxNow());
+    eq('T95.1 没有数据:统计清空', inject.injectStats.last, null);
+    // 有数据但什么都没有可注入
+    await speak(1);
+    stateMod.beginEvent(ctxNow()); stateMod.ensureData(ctxNow());
+    inject.injectStats.last = { tokens: 999, parts: {} };
+    inject.refreshInject(ctxNow());
+    eq('T95.2 有数据但没有内容可注入:统计也清空', inject.injectStats.last, null);
 });
 
 async function runAll() {

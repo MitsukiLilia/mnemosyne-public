@@ -71,6 +71,7 @@ export const pointId = (cap, i) => `${cap.id}:${i}`;
 
 const POINT_KEY_MAX = 60;
 const POINT_TEXT_MAX = 120;
+const POINT_LINE_MAX = 300; // 台词:t 是「说话人:「原句」」,要留得下整句原话,所以单独放宽
 const POINT_ORIGIN_MAX = 120; // 物品的来历 d
 const ALIAS_MAX = 4;
 export const ITEM_KIND = '物品';
@@ -133,7 +134,7 @@ export function normalizePoints(raw, max = 5, threadMax = threadCapOf(max)) {
         if (!POINT_KINDS.includes(k)) continue;
         const thread = isThreadKind(k);
         if (thread ? nThread >= threadMax : nOther >= max) continue;
-        const t = String(p.t ?? '').replace(/\s+/g, ' ').trim().slice(0, POINT_TEXT_MAX);
+        const t = String(p.t ?? '').replace(/\s+/g, ' ').trim().slice(0, k === '台词' ? POINT_LINE_MAX : POINT_TEXT_MAX);
         if (!t || seen.has(k + t)) continue;
         seen.add(k + t);
         const pt = { k, t, key: joinKeys(keysOf(p.key), POINT_KEY_MAX) };

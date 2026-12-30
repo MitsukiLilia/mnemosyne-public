@@ -265,14 +265,18 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         // 失败相关的条目(记录失败、折叠失败、被模型拒绝)单独一组,放在统计卡正下方:出了事一打开就看得到
         let fails = '';
         if (status.error) {
-            const tip = status.error.truncated
+            const tip = status.error.truncated === 'maybe'
+                ? `点「${failed ? '继续补建' : '补建历史'}」或等下一条消息再试一次`
+                : status.error.truncated
                 ? '调高「设置 → 生成模型」里的单次输出上限,再点「补建历史」'
                 : `修好连接后点「${failed ? '继续补建' : '补建历史'}」或等下一条消息再试`;
             fails += noteRow('err', I.ICON_WARN, `<b>最近一次记录失败</b><p>${esc(status.error.msg)}</p>`, `${fmtTime(status.error.ts)} · ${tip}`);
         }
         const fe = status.foldError;
         if (fe) {
-            const tip = (fe.truncated
+            const tip = (fe.truncated === 'maybe'
+                ? '可以点「立即折叠」再试一次'
+                : fe.truncated
                 ? '调高「设置 → 生成模型」里的单次输出上限,再点「立即折叠」'
                 : '可以点「立即折叠」重试;反复出现的话换一个生成模型')
                 + (fe.paused ? ' · 已连续失败 2 次,自动折叠暂停,点「立即折叠」或改设置后恢复' : '');
@@ -739,6 +743,8 @@ export function createPanel({ getCtx, onSettingsChanged }) {
 
     function settingsPage(c, s) {
         const profiles = c.ConnectionManagerRequestService?.getSupportedProfiles?.() || [];
+        // 酒馆 1.20 起可以在配置里排除「自定义连接」,这样的配置不能单独拿来发请求:不列;已经选着的留着并标明
+        const profileExcluded = p => p?.['custom-connection']?.excluded === true;
         const ca = s.customApi;
         const models = ui.models;
         // 记录语言按预设各记一份:显示的是当前预设下生效的那个
@@ -752,7 +758,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             <label class="mn-field"><span class="mn-field-label">主题</span>${selectHtml('theme', s.theme, [['auto', '跟随系统'], ['day', '日间'], ['night', '夜间']])}</label>
         </section>
         <section class="mn-group">${secHead('记录')}
-            ${numField('reserve', '保留楼层数', s.reserve, { min: 0, max: 50, hint: '最近这几层始终保留原文,不记录、不隐藏' })}
+            ${numField('reserve', '保留楼层数', s.reserve, { min: 1, max: 50, hint: '最近这几层始终保留原文,不记录、不隐藏;最少 1 层' })}
             ${numField('foldThreshold', '折叠阈值(tokens)', s.foldThreshold, { min: 500, step: 100, hint: '未折叠札记合计超过它就折叠最早的一半' })}
             ${numField('preludeBudget', '前情上限(tokens)', s.preludeBudget, { min: 1000, max: 50000, step: 500, hint: '前情超过它时,把最早的两篇合并成一篇;越近的篇章保留越多细节' })}
             ${numField('batchMaxRounds', '补建每批轮数上限', s.batchMaxRounds, { min: 1, max: 40 })}
@@ -778,7 +784,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             ${numField('injectBudgetPct', '预算(占上下文 %)', Math.round(s.injectBudgetRatio * 100), { min: 1, max: 80, hint: '超了先丢最旧的札记,再丢最旧的锚点;分节和伏笔页的线不裁' })}
         </section>
         <section class="mn-group">${secHead('生成模型')}
-            <label class="mn-field"><span class="mn-field-label">连接</span>${selectHtml('profileId', s.profileId, [['', '跟随酒馆当前连接'], ...profiles.map(p => [p.id, p.name])])}<span class="mn-hint">指定 Connection Profile 后,记录和折叠不占用主连接</span></label>
+            <label class="mn-field"><span class="mn-field-label">连接</span>${selectHtml('profileId', s.profileId, [['', '跟随酒馆当前连接'], ...profiles.filter(p => !profileExcluded(p) || p.id === s.profileId).map(p => [p.id, profileExcluded(p) ? `${p.name}(排除了自定义连接,不能用)` : p.name])])}<span class="mn-hint">指定 Connection Profile 后,记录和折叠不占用主连接</span></label>
             ${numField('maxOutputTokens', '单次输出上限(max_tokens)', s.maxOutputTokens, { min: 1024, max: 1000000, hint: '每次请求允许模型输出的最大 token 数,模型的思考也算在内。带思考的模型折叠长记忆时需要比较大的额度,太小会被截断。所用模型不接受这么大的值时,按它的实际上限调低。' })}
             <div class="mn-srow"><div class="mn-lead"><span class="mn-lead-label mn-lead-label-s">独立 API</span>${dots}${switchHtml('set-capi', ca.enabled, '独立 API')}</div><div class="mn-row-sub">OpenAI 兼容端点,优先于上面的连接</div></div>
             <label class="mn-field"><span class="mn-field-label">Base URL</span><input class="mn-input" type="text" data-capi="baseUrl" value="${esc(ca.baseUrl)}" placeholder="https://…/v1" spellcheck="false"></label>
