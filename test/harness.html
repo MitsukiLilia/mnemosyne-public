@@ -101,7 +101,7 @@ const extensionSettings = {};
 const macroReg = {};
 
 const fx = { batchFail: false, mergeFail: false, polishFail: false, garbage: false, mergePairs: false,
-    calls: { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0 }, onBatch: null, seen: new Map(), llmMs: 0, delay: 0,
+    calls: { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0, check: 0 }, onBatch: null, seen: new Map(), llmMs: 0, delay: 0,
     seq: 0, pointsFn: null, resolveFn: null, draft: null, polishFn: null, lastBatch: '', lastMerge: '', lastSystem: '', lastPolish: '',
     shiftsFn: null, nowFn: null, mergeExtra: null, keysFn: null,
     chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '',
@@ -178,6 +178,13 @@ async function generateRaw({ prompt, systemPrompt, responseLength }) {
             if (fx.tidyFail && fx.tidyFail(fx.calls.tidy)) throw new Error('mock: 整理请求失败');
             const ids = [...prompt.split('【生效中的锚点】\n')[1].matchAll(/^\[([^\]]+)\] /gm)].map(m => m[1]);
             return JSON.stringify({ resolved: fx.tidyFn ? fx.tidyFn(ids, fx.calls.tidy) : [], ...(fx.tidyExtra ? fx.tidyExtra(prompt, fx.calls.tidy) : {}) }); // v0.8.0:tidyExtra 给顶层 threads
+        }
+        if (systemPrompt.includes('记录核对员')) { // v0.9.4:按事实核对已有的记录;checkFn(prompt) 给 fixes,默认一条都不改
+            fx.calls.check++;
+            fx.lastCheck = prompt; fx.lastCheckSystem = systemPrompt;
+            if (fx.onCheck) await fx.onCheck(prompt);
+            if (fx.checkFail) throw new Error('mock: 核对请求失败');
+            return JSON.stringify({ fixes: fx.checkFn ? fx.checkFn(prompt) : [] });
         }
         if (systemPrompt.includes('文字润色师')) {
             fx.calls.polish++;
@@ -260,8 +267,9 @@ async function resetWorld(opts = {}) {
     Object.assign(fx, { blockAll: false, blockFloor: null, emptyOnce: 0, batchFail: false, mergeFail: false, polishFail: false, garbage: false, mergePairs: false, onBatch: null, delay: 0,
         pointsFn: null, resolveFn: null, draft: null, polishFn: null, lastBatch: '', lastMerge: '', lastPolish: '', shiftsFn: null, nowFn: null, mergeExtra: null, keysFn: null,
         chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '', tidyExtra: null,
-        maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null, capsExtra: null, conflictsFn: null, systems: [], prompts: [] });
-    fx.calls = { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0 }; fx.seen = new Map(); fx.llmMs = 0;
+        maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null, capsExtra: null, conflictsFn: null, systems: [], prompts: [],
+        checkFn: null, onCheck: null, checkFail: false, lastCheck: '', lastCheckSystem: '' });
+    fx.calls = { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0, check: 0 }; fx.seen = new Map(); fx.llmMs = 0;
     world.presetName = ''; world.slash = undefined; world.parser = undefined; world.power = undefined; world.cmrs = undefined; delete extensionSettings.connectionManager; toasts.length = 0; llmMod.outputFallback.from = null;
     S({ foldThreshold: 1e9, autoRecord: true, ...opts }); // 插件默认关自动记录(装上不擅自花 token);断言按「已开启」写,这里显式打开
     floorSeq = 0;
@@ -4666,6 +4674,290 @@ T('T95 没有记忆的聊天:首页不留上一个聊天的注入数字', async 
     inject.injectStats.last = { tokens: 999, parts: {} };
     inject.refreshInject(ctxNow());
     eq('T95.2 有数据但没有内容可注入:统计也清空', inject.injectStats.last, null);
+});
+
+// ── v0.9.4:保存事实后,按事实核对已有的记录 ──
+const FIX_PEOPLE = '### 甲\n倾向:遇事先观察再开口\n当前:在灯塔下等人\n来由:#2 某事 → 从观望变成同行\n特征:褐色的眼睛,左颊有一道疤\n称呼:叫乙「小乙」\n### 乙\n特征:栗色短发\n### 丙\n当前:赶路';
+/** 4 则札记:第 1 则已折叠(带 looks 和一条物品锚点),第 3 则未折叠(带 looks 和一条物品必留点);人物块里甲、乙各有特征行;三条提醒。 */
+async function seedFix() {
+    await setupCaps(6); S({ autoRecord: false });
+    const d = data();
+    const [c0, , c2] = d.capsules;
+    c0.folded = true;
+    c0.looks = [{ who: '甲', t: '褐色的眼睛' }];
+    c0.points = [{ id: `${c0.id}:0`, k: '物品', t: '老陈的怀表', key: '怀表', d: '铜壳,表盖上刻着一座灯塔', at: c0.toId }];
+    c2.looks = [{ who: '甲', t: '褐色的眼睛,个子很高' }];
+    c2.points = [{ id: `${c2.id}:0`, k: '物品', t: '乙的伞', key: '伞/雨伞', d: '黑色长柄伞,伞柄是弯的', at: c2.toId }];
+    d.memory = { sections: { prelude: '前情。', people: FIX_PEOPLE, now: '地点:灯塔\n在场:甲', timeline: '', open: '' }, retired: {}, text: '', tokens: 0, ts: 1 };
+    memMod.rebuildText(d);
+    const al = (id, kind, about, was) => ({ id, kind, capId: c2.id, floor: 1, floorId: c2.toId, about, was, now: '灰色的眼睛', ts: 1 });
+    d.alerts = [al('al-hit', 'attr', '甲', '褐色的眼睛,左颊有一道疤'), al('al-part', 'attr', '甲', '褐色'), al('al-miss', 'attr', '甲', '黑色的头发'), al('al-fact', 'fact', '甲', '褐色的眼睛,左颊有一道疤'), al('al-other', 'attr', '乙', '褐色的眼睛,左颊有一道疤')];
+    return d;
+}
+/** 核对请求里含 needle 的那一行的编号。 */
+const fixIdOf = (prompt, needle) => (prompt.split('【已记下的固定信息】\n')[1] || '').split('\n').find(l => l.includes(needle))?.match(/^\[([^\]]+)\]/)?.[1];
+const hasNotice = (part) => status.notices.some(n => n.msg.includes(part));
+
+T('T96 保存事实后核对:特征行被改、其余不动、fixes 记一笔、对应的提醒清掉', async () => {
+    const d = await seedFix();
+    const mem0 = d.memory, nv = d.versions.length, c0Looks = JSON.stringify(d.capsules[0].looks);
+    fx.checkFn = (p) => [{ id: fixIdOf(p, '甲:褐色的眼睛,左颊'), to: '灰色的眼睛,左颊有一道疤' }];
+    const ret = factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的');
+    check('T96.1 setFacts 照旧同步返回规整后的数组,事实当场存好', Array.isArray(ret) && ret.join() === '甲的眼睛是灰色的' && d.facts.join() === '甲的眼睛是灰色的');
+    eq('T96.2 保存当下记录还没改(核对在后面异步跑)', d.memory.sections.people, FIX_PEOPLE);
+    eq('T96.2b 核对期间占着互斥(status.busy = check)', status.busy, 'check');
+    await api.whenIdle(); await sleep(10);
+    eq('T96.3 发了 1 次核对请求', fx.calls.check, 1);
+    check('T96.4 请求:事实只有新增的那一行;人物特征带编号;已折叠札记的 looks 不在里面', fx.lastCheck.startsWith('【要核对的事实(用户确认)】\n- 甲的眼睛是灰色的\n\n【已记下的固定信息】\n[P1] 甲:褐色的眼睛,左颊有一道疤\n[P2] 乙:栗色短发\n[L1] 甲:褐色的眼睛,个子很高\n[I1] 老陈的怀表:铜壳,表盖上刻着一座灯塔\n[I2] 乙的伞:黑色长柄伞,伞柄是弯的') && !fx.lastCheck.includes('丙'), fx.lastCheck);
+    eq('T96.5 只换了甲的「特征」这一行,人物一节其余的字没动', d.memory.sections.people, FIX_PEOPLE.replace('特征:褐色的眼睛,左颊有一道疤', '特征:灰色的眼睛,左颊有一道疤'));
+    check('T96.6 全文跟着改了;其余各节原样;长期记忆换成了新对象', d.memory.text.includes('特征:灰色的眼睛,左颊有一道疤') && !d.memory.text.includes('特征:褐色') && d.memory.sections.prelude === '前情。' && d.memory.sections.now === '地点:灯塔\n在场:甲' && d.memory !== mem0);
+    eq('T96.7 不往版本链里压版本', d.versions.length, nv);
+    const f = d.fixes?.[0];
+    check('T96.8 data.fixes 多一笔:kind、who、was、to、fact,特征行没有 capId', d.fixes?.length === 1 && f.kind === 'look' && f.who === '甲' && f.was === '褐色的眼睛,左颊有一道疤' && f.to === '灰色的眼睛,左颊有一道疤' && f.fact === '甲的眼睛是灰色的' && !('capId' in f) && f.ts > 0, JSON.stringify(d.fixes));
+    eq('T96.9 对得上的待处理提醒清掉(全等的、从改前那行里截出来的一段都算);说的是别的特征的、fact 类的、别人的都留着', d.alerts.map(a => a.id).join(), 'al-miss,al-fact,al-other');
+    check('T96.10 没让改的对象都没动(札记的 looks、物品的 d)', JSON.stringify(d.capsules[0].looks) === c0Looks && d.capsules[2].looks[0].t === '褐色的眼睛,个子很高' && d.capsules[0].points[0].d === '铜壳,表盖上刻着一座灯塔');
+    check('T96.11 提示一句「已按事实改正 1 处记录」', hasNotice('已按事实改正 1 处记录'), JSON.stringify(status.notices));
+    check('T96.12 注入里是改后的特征', inject.refreshInject(ctxNow()).includes('灰色的眼睛,左颊有一道疤'));
+    eq('T96.13 核对完互斥放开', status.busy, null);
+    // 记录语言是日语时,核对提示词末尾照样接语言说明
+    S({ recordLang: 'ja' });
+    fx.checkFn = null;
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的\n乙是左撇子'); await api.whenIdle(); await sleep(10);
+    check('T96.14 记录语言为日语:提示词末尾接了语言说明,事实只给新增的一行', fx.lastCheckSystem.includes('一律用日语') && fx.lastCheck.includes('- 乙是左撇子') && !fx.lastCheck.includes('- 甲的眼睛是灰色的'), fx.lastCheck.slice(0, 80));
+    check('T96.15 模型一条都不改:不记 fixes、不出声', d.fixes.length === 1 && !hasNotice('已按事实改正 0'));
+});
+
+T('T97 未折叠札记的 looks、物品的 d 同样被改;已折叠札记的 looks 不变', async () => {
+    const d = await seedFix();
+    const [c0, , c2] = d.capsules;
+    const mem0 = d.memory;
+    fx.checkFn = (p) => [
+        { id: fixIdOf(p, '甲:褐色的眼睛,个子很高'), to: '灰色的眼睛,个子很高' },
+        { id: fixIdOf(p, '老陈的怀表'), to: '老陈的怀表:银壳,表盖上刻着一座灯塔' }, // 把「名字:」也抄回来了:去掉再存
+        { id: fixIdOf(p, '乙的伞'), to: '红色长柄伞,伞柄是弯的' },
+    ];
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的\n老陈的怀表是银壳的\n乙的伞是红色的'); await api.whenIdle(); await sleep(10);
+    eq('T97.1 未折叠札记的 looks 改了', c2.looks[0].t, '灰色的眼睛,个子很高');
+    eq('T97.2 已折叠札记的 looks 原样留着', c0.looks[0].t, '褐色的眼睛');
+    eq('T97.3 生效锚点的 d 落到来源的那个点上(模型多抄的「名字:」去掉)', c0.points[0].d, '银壳,表盖上刻着一座灯塔');
+    eq('T97.4 未折叠札记里物品必留点的 d 改了', c2.points[0].d, '红色长柄伞,伞柄是弯的');
+    check('T97.5 全文的锚点行跟着变;人物块没让改就没动,长期记忆还是原来的对象', d.memory.text.includes('来历:银壳,表盖上刻着一座灯塔') && d.memory.sections.people === FIX_PEOPLE && d.memory === mem0, d.memory.text);
+    const by = Object.fromEntries(d.fixes.map(f => [f.kind + ':' + f.who, f]));
+    check('T97.6 fixes 三笔:capId 对得到札记,物品的 who 是它的关键词,fact 记这次核对的全部行', d.fixes.length === 3 && by['cap-look:甲']?.capId === c2.id && by['item:怀表']?.capId === c0.id && by['item:伞']?.capId === c2.id
+        && by['item:伞'].was === '黑色长柄伞,伞柄是弯的' && by['item:伞'].to === '红色长柄伞,伞柄是弯的' && by['item:伞'].fact === '甲的眼睛是灰色的;老陈的怀表是银壳的;乙的伞是红色的', JSON.stringify(d.fixes));
+    check('T97.7 提示「已按事实改正 3 处记录」', hasNotice('已按事实改正 3 处记录'));
+    // fixes 只留最新 50 条
+    d.fixes = Array.from({ length: 49 }, (_, i) => ({ ts: 1, fact: 'x', kind: 'look', who: `旧${i}`, was: 'a', to: 'b' }));
+    fx.checkFn = (p) => [{ id: fixIdOf(p, '甲:褐色的眼睛,左颊'), to: '灰色的眼睛,左颊有一道疤' }, { id: fixIdOf(p, '乙:栗色短发'), to: '黑色短发' }];
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的\n老陈的怀表是银壳的\n乙的伞是红色的\n乙是黑发'); await api.whenIdle(); await sleep(10);
+    check('T97.8 fixes 超过 50 条只留最新的', d.fixes.length === 50 && d.fixes[0].who === '旧1' && d.fixes[49].who === '乙' && d.fixes[48].who === '甲', d.fixes.length + ' ' + d.fixes[0].who);
+    check('T97.9 一次改两个人的特征行,各改各的', d.memory.sections.people === FIX_PEOPLE.replace('特征:褐色的眼睛,左颊有一道疤', '特征:灰色的眼睛,左颊有一道疤').replace('特征:栗色短发', '特征:黑色短发'), d.memory.sections.people);
+    // 物品超过 100 条:只给名字或关键词出现在事实文字里的
+    const big = { capsules: [{ id: 'cb', folded: true, points: Array.from({ length: 120 }, (_, i) => ({ id: `cb:${i}`, k: '物品', t: `物件${i}号`, key: i === 7 ? '铜铃/铃' : `物件${i}号`, d: `外观${i}`, at: 'x' })) }], memory: { sections: { people: '### 甲\n特征:褐色的眼睛' }, retired: {} } };
+    const ts = factsMod.checkTargets(big, '铜铃是黄色的\n物件33号缺了一角');
+    check('T97.10 物品超过 100 条:只给名字或关键词出现在事实里的,人物照给', ts.map(t => `${t.id}:${t.who}`).join() === 'P1:甲,I1:铜铃,I2:物件33号', ts.map(t => `${t.id}:${t.who}`).join());
+    eq('T97.11 物品不超过 100 条:全给', factsMod.checkTargets({ ...big, capsules: [{ ...big.capsules[0], points: big.capsules[0].points.slice(0, 100) }] }, '无关的事实').length, 101);
+    check('T97.12 撤下的物品锚点、没有 d 的物品不算对象', (() => { const b = { capsules: [{ id: 'cc', folded: true, points: [{ id: 'cc:0', k: '物品', t: '甲的伞', key: '伞', d: '黑色', at: 'x' }, { id: 'cc:1', k: '物品', t: '钥匙', key: '钥匙', at: 'x' }, { id: 'cc:2', k: '约定', t: '伞的约定', key: '伞', d: '不该收', at: 'x' }] }], memory: { sections: { people: '' }, retired: { 'cc:0': '手动撤下' } } }; return factsMod.checkTargets(b, '').length === 0; })());
+});
+
+T('T98 不发请求的情况:没有新增行、没有核对对象、插件关着;改了字的行算新增', async () => {
+    const d = await seedFix();
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的\n乙是左撇子'); await api.whenIdle();
+    eq('T98.0 前置:第一次保存发了 1 次', fx.calls.check, 1);
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的\n乙是左撇子'); await api.whenIdle();
+    eq('T98.1 原样保存:不发请求', fx.calls.check, 1);
+    factsMod.setFacts(ctxNow(), '乙是左撇子'); await api.whenIdle();
+    eq('T98.2 只删行:不发请求', fx.calls.check, 1);
+    factsMod.setFacts(ctxNow(), '  乙是左撇子  \n\n乙是左撇子'); await api.whenIdle();
+    eq('T98.3 只是多了空白、重复行(规整后一样):不发请求', fx.calls.check, 1);
+    factsMod.setFacts(ctxNow(), '乙是右撇子'); await api.whenIdle();
+    check('T98.4 改了字的行算新增:发请求,只给这一行', fx.calls.check === 2 && fx.lastCheck.includes('- 乙是右撇子') && !fx.lastCheck.includes('左撇子'), fx.lastCheck.slice(0, 60));
+    S({ enabled: false });
+    factsMod.setFacts(ctxNow(), '乙是右撇子\n丙怕水'); await api.whenIdle();
+    eq('T98.5 插件关着:保存事实不自动发请求', fx.calls.check, 2);
+    S({ enabled: true });
+    factsMod.setFacts(ctxNow(), ''); await api.whenIdle();
+    check('T98.6 清空事实:不发请求,事实字段删掉', fx.calls.check === 2 && !('facts' in d));
+    // 没有任何核对对象
+    d.memory = null; for (const c of d.capsules) { c.folded = false; delete c.looks; c.points = [{ id: `${c.id}:0`, k: '物品', t: '一把钥匙', key: '钥匙', at: c.toId }]; }
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); await api.whenIdle();
+    check('T98.7 没有任何核对对象:不发请求、不占互斥、不出声', fx.calls.check === 2 && status.busy === null && !hasNotice('核对') && !hasNotice('改正'), JSON.stringify(status.notices));
+    const r = await recorder.checkFactsExclusive(ctxNow());
+    check('T98.8 手动跑也一样:没有对象不发请求', fx.calls.check === 2 && r.fixed === 0 && r.none === true, JSON.stringify(r));
+    // 还没有记忆数据的聊天
+    await resetWorld({ reserve: 3 });
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); await api.whenIdle();
+    check('T98.9 还没有任何记录的聊天:事实存好,不发请求', fx.calls.check === 0 && data().facts.join() === '甲的眼睛是灰色的');
+    // 只有未折叠札记的 looks、没有长期记忆:也算有对象
+    await setupCaps(6); S({ autoRecord: false });
+    data().capsules[1].looks = [{ who: '甲', t: '褐色的眼睛' }];
+    fx.checkFn = (p) => [{ id: 'L1', to: '灰色的眼睛' }];
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); await api.whenIdle(); await sleep(10);
+    check('T98.10 没有长期记忆、只有未折叠札记的 looks:照样核对、照样改', fx.calls.check === 1 && data().capsules[1].looks[0].t === '灰色的眼睛' && data().memory === null && data().fixes.length === 1);
+});
+
+T('T99 模型返回不合法的条目:丢掉那一条,其余照改', async () => {
+    const d = await seedFix();
+    const [c0, , c2] = d.capsules;
+    fx.checkFn = (p) => [
+        { id: 'P9', to: '不存在的编号' },
+        { id: fixIdOf(p, '乙:栗色短发'), to: '   ' },                               // 空的 to
+        { id: fixIdOf(p, '甲:褐色的眼睛,个子很高'), to: '灰'.repeat(61) },           // looks 超过 60 字
+        { id: fixIdOf(p, '老陈的怀表'), to: '银'.repeat(121) },                       // d 超过 120 字
+        { id: fixIdOf(p, '乙的伞'), to: '黑色长柄伞,伞柄是弯的' },                   // 和原文一样
+        { to: '没有编号' }, null, '乱写',
+        { id: `[${fixIdOf(p, '甲:褐色的眼睛,左颊')}]`, to: '灰色的眼睛,\n左颊有一道疤' }, // 编号带了方括号、to 里有换行:认,压成一行
+        { id: fixIdOf(p, '甲:褐色的眼睛,左颊'), to: '同一个编号的第二条不认' },
+    ];
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); await api.whenIdle(); await sleep(10);
+    check('T99.1 只有合法的那一条生效', d.fixes?.length === 1 && d.fixes[0].to === '灰色的眼睛, 左颊有一道疤' && d.memory.sections.people.includes('特征:灰色的眼睛, 左颊有一道疤\n称呼:叫乙「小乙」'), JSON.stringify(d.fixes));
+    check('T99.2 其余对象原样', d.memory.sections.people.includes('特征:栗色短发') && c2.looks[0].t === '褐色的眼睛,个子很高' && c0.points[0].d === '铜壳,表盖上刻着一座灯塔' && c2.points[0].d === '黑色长柄伞,伞柄是弯的');
+    check('T99.3 提示的是实际改的条数', hasNotice('已按事实改正 1 处记录'));
+    // fixes 不是数组、整个返回不像样
+    const d2 = await seedFix();
+    fx.checkFn = () => '不是数组';
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); await api.whenIdle(); await sleep(10);
+    check('T99.4 fixes 不是数组:当没有,不报错', d2.memory.sections.people === FIX_PEOPLE && !d2.fixes && !status.notices.some(n => n.msg.includes('失败')));
+    // 正好卡在上限上的收
+    fx.checkFn = (p) => [{ id: fixIdOf(p, '甲:褐色的眼睛,个子很高'), to: '灰'.repeat(60) }, { id: fixIdOf(p, '老陈的怀表'), to: '银'.repeat(120) }];
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的\n怀表是银的'); await api.whenIdle(); await sleep(10);
+    check('T99.5 正好 60 字 / 120 字:收', d2.capsules[2].looks[0].t.length === 60 && d2.capsules[0].points[0].d.length === 120);
+});
+
+T('T100 核对请求失败:事实照样存好,记录不变,有失败提示;有任务在跑时这次不核对', async () => {
+    const d = await seedFix();
+    const snap = JSON.stringify([d.memory, d.capsules.map(c => [c.looks, c.points]), d.alerts]);
+    fx.checkFail = true;
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); await api.whenIdle(); await sleep(10);
+    eq('T100.1 事实照样存好', d.facts.join(), '甲的眼睛是灰色的');
+    check('T100.2 记录、提醒都没变,没有 fixes', JSON.stringify([d.memory, d.capsules.map(c => [c.looks, c.points]), d.alerts]) === snap && !d.fixes);
+    check('T100.3 失败提示带原因,并说明可以点「核对记录」重试', status.notices.some(n => n.msg.includes('事实已保存') && n.msg.includes('mock: 核对请求失败') && n.msg.includes('点「核对记录」重试')), JSON.stringify(status.notices));
+    eq('T100.4 失败后互斥放开', status.busy, null);
+    eq('T100.5 请求失败不重发', fx.calls.check, 1);
+    // 重试入口:手动核对(全部事实)
+    fx.checkFail = false;
+    fx.checkFn = (p) => [{ id: fixIdOf(p, '甲:褐色的眼睛,左颊'), to: '灰色的眼睛,左颊有一道疤' }];
+    const r = await recorder.checkFactsExclusive(ctxNow());
+    check('T100.6 之后手动再核对一次就改过来了', r.fixed === 1 && d.memory.sections.people.includes('特征:灰色的眼睛,左颊有一道疤'), JSON.stringify(r));
+    // 有任务在跑(写札记)时保存事实:这次不核对,提示里说明
+    const d2 = await seedFix();
+    preload(3, 7);
+    let saved = false;
+    fx.onBatch = async () => { if (!saved) { saved = true; factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); } };
+    await backfillAll();
+    fx.onBatch = null;
+    check('T100.7 正在写札记时保存事实:事实存好、不发核对请求、提示可以稍后手动核对', saved && d2.facts.join() === '甲的眼睛是灰色的' && fx.calls.check === 0 && hasNotice('有任务正在进行') && hasNotice('核对记录'), JSON.stringify(status.notices));
+});
+
+T('T101 等待期间聊天换了、长期记忆被换掉:不写任何东西;个别对象变了只丢那几条', async () => {
+    const all = (p) => [
+        { id: fixIdOf(p, '甲:褐色的眼睛,左颊'), to: '灰色的眼睛,左颊有一道疤' },
+        { id: fixIdOf(p, '甲:褐色的眼睛,个子很高'), to: '灰色的眼睛,个子很高' },
+        { id: fixIdOf(p, '乙的伞'), to: '红色长柄伞,伞柄是弯的' },
+    ];
+    const snapOf = (d) => JSON.stringify([d.memory, d.capsules.map(c => [c.looks, c.points]), d.alerts, d.fixes]);
+    // 聊天换了
+    let d = await seedFix();
+    let snap = snapOf(d);
+    const oldMeta = chatMetadata;
+    fx.checkFn = all;
+    fx.onCheck = async () => { chatMetadata = {}; };
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); await api.whenIdle(); await sleep(10);
+    check('T101.1 等待期间切了聊天:原聊天的记录一个字没写', fx.calls.check === 1 && snapOf(d) === snap && !d.fixes && !hasNotice('已按事实改正'), snapOf(d).slice(0, 200));
+    check('T101.1b 新聊天里也没有写进任何东西', !chatMetadata.mnemosyne);
+    chatMetadata = oldMeta;
+    // 长期记忆被换掉(用户在等待期间手动保存了某一节、撤销了折叠)
+    d = await seedFix(); snap = snapOf(d);
+    fx.checkFn = all;
+    fx.onCheck = async () => { d.memory = { ...d.memory }; };
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); await api.whenIdle(); await sleep(10);
+    check('T101.2 等待期间长期记忆被换掉:整次放弃,札记里的 looks、物品的 d 也不写', fx.calls.check === 1 && snapOf(d) === snap && !d.fixes && !hasNotice('已按事实改正'));
+    // 这几行事实在等待期间被改掉
+    d = await seedFix(); snap = snapOf(d);
+    fx.checkFn = all;
+    fx.onCheck = async () => { d.facts = ['甲的眼睛是褐色的']; };
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); await api.whenIdle(); await sleep(10);
+    check('T101.3 等待期间这行事实被改掉:整次放弃', snapOf(d) === snap && !d.fixes);
+    // 个别对象变了:只丢那几条
+    d = await seedFix();
+    const c2 = d.capsules[2];
+    fx.checkFn = all;
+    fx.onCheck = async () => { c2.looks[0].t = '用户手动改过的外貌'; c2.points[0] = { ...c2.points[0] }; };
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); await api.whenIdle(); await sleep(10);
+    check('T101.4 个别对象在等待期间变了:那几条不写,其余照改', d.fixes?.length === 1 && d.fixes[0].kind === 'look' && c2.looks[0].t === '用户手动改过的外貌' && c2.points[0].d === '黑色长柄伞,伞柄是弯的' && d.memory.sections.people.includes('特征:灰色的眼睛,左颊有一道疤'), JSON.stringify(d.fixes));
+    // 札记在等待期间被删
+    d = await seedFix();
+    const gone = d.capsules[2];
+    fx.checkFn = all;
+    fx.onCheck = async () => { d.capsules.splice(2, 1); };
+    factsMod.setFacts(ctxNow(), '甲的眼睛是灰色的'); await api.whenIdle(); await sleep(10);
+    check('T101.5 札记在等待期间被删:它名下的两条不写', d.fixes?.length === 1 && gone.looks[0].t === '褐色的眼睛,个子很高' && gone.points[0].d === '黑色长柄伞,伞柄是弯的');
+    fx.onCheck = null;
+});
+
+T('T102 面板:「核对记录」对全部事实跑、两种结果的提示、「按事实改过 N 处」', async () => {
+    const d = await seedFix();
+    api.panel.open('memory'); api.panel.renderNow();
+    const btn = () => sroot().querySelector('[data-block="facts"] [data-action="check-facts"]');
+    const toastText = () => sroot().querySelector('.mn-toast').textContent;
+    check('T102.1 事实为空:没有「核对记录」按钮', !btn());
+    d.facts = ['甲的眼睛是灰色的', '乙的伞是红色的']; api.panel.renderNow();
+    check('T102.2 有事实、非编辑状态:有「核对记录」按钮,带线条图标,没有 emoji', !!btn() && btn().textContent === '核对记录' && !!btn().querySelector('svg') && !btn().disabled);
+    check('T102.3 还没改过:没有「按事实改过」一行', !sroot().querySelector('[data-action="toggle-fixes"]'));
+    await clickBtn('[data-action="edit-facts"]');
+    check('T102.4 编辑状态:不显示「核对记录」', !btn() && !!sroot().querySelector('textarea[data-edit="facts"]'));
+    await clickBtn('[data-action="cancel-facts"]');
+    // 没有矛盾
+    await clickBtn('[data-block="facts"] [data-action="check-facts"]'); await api.whenIdle(); await sleep(30);
+    check('T102.5 手动核对:对全部事实跑', fx.calls.check === 1 && fx.lastCheck.startsWith('【要核对的事实(用户确认)】\n- 甲的眼睛是灰色的\n- 乙的伞是红色的\n\n'), fx.lastCheck.slice(0, 80));
+    eq('T102.6 没有矛盾:提示「没有发现与事实矛盾的记录」', toastText(), '没有发现与事实矛盾的记录');
+    // 有矛盾
+    fx.checkFn = (p) => [{ id: fixIdOf(p, '甲:褐色的眼睛,左颊'), to: '灰色的眼睛,左颊有一道疤' }, { id: fixIdOf(p, '乙的伞'), to: '红色长柄伞,伞柄是弯的' }];
+    await clickBtn('[data-block="facts"] [data-action="check-facts"]'); await api.whenIdle(); await sleep(30);
+    eq('T102.7 改了:提示「已按事实改正 2 处记录」', toastText(), '已按事实改正 2 处记录');
+    const more = () => sroot().querySelector('[data-block="facts"] [data-action="toggle-fixes"]');
+    check('T102.8 事实块下面多一行「按事实改过 2 处」,默认收起', more()?.textContent === '按事实改过 2 处' && more().getAttribute('aria-expanded') === 'false' && !sroot().querySelector('.mn-fixes'));
+    await clickBtn('[data-block="facts"] [data-action="toggle-fixes"]');
+    const rows = [...sroot().querySelectorAll('.mn-fixes .mn-fix')].map(x => x.textContent);
+    check('T102.9 展开逐条列:谁/什么、改前 → 改后,最新的在前;只读(没有按钮)', rows.length === 2 && rows.includes('甲(特征):褐色的眼睛,左颊有一道疤 → 灰色的眼睛,左颊有一道疤') && rows.includes('伞(物品外观):黑色长柄伞,伞柄是弯的 → 红色长柄伞,伞柄是弯的') && !sroot().querySelector('.mn-fixes button'), JSON.stringify(rows));
+    check('T102.10 人物块显示的是改后的特征', (() => { api.panel.renderNow(); return sroot().querySelector('[data-block="people"]').textContent.includes('甲'); })() && d.memory.sections.people.includes('特征:灰色的眼睛'));
+    // 失败
+    fx.checkFail = true;
+    await clickBtn('[data-block="facts"] [data-action="check-facts"]'); await api.whenIdle(); await sleep(30);
+    check('T102.11 手动核对失败:提示带原因,可以再点一次', toastText().includes('核对失败') && toastText().includes('mock: 核对请求失败') && toastText().includes('核对记录'), toastText());
+    fx.checkFail = false;
+    // 核对中:按钮禁用
+    let during = null;
+    fx.onCheck = async () => { api.panel.renderNow(); during = { disabled: btn().disabled, text: btn().textContent, busy: status.busy }; };
+    await clickBtn('[data-block="facts"] [data-action="check-facts"]'); await api.whenIdle(); await sleep(30);
+    check('T102.12 核对中:按钮禁用并写「核对中……」', during?.disabled === true && during.text === '核对中……' && during.busy === 'check', JSON.stringify(during));
+    fx.onCheck = null;
+    // 保存按钮走 setFacts:新增的行自动核对
+    const n0 = fx.calls.check;
+    await clickBtn('[data-action="edit-facts"]');
+    const ta = sroot().querySelector('textarea[data-edit="facts"]');
+    ta.value = ta.value + '\n丙怕水';
+    await clickBtn('[data-action="save-facts"]'); await api.whenIdle(); await sleep(30);
+    check('T102.13 面板里保存事实:只拿新增的一行去核对', fx.calls.check === n0 + 1 && fx.lastCheck.includes('- 丙怕水') && !fx.lastCheck.includes('- 甲的眼睛是灰色的'), fx.lastCheck.slice(0, 60));
+    // 旧数据没有 fixes 字段
+    delete d.fixes; api.panel.renderNow();
+    check('T102.14 没有 fixes 字段的旧数据:当空,不显示那一行', factsMod.fixesOf(d).length === 0 && factsMod.fixesOf(null).length === 0 && !more());
+    api.panel.close();
+});
+
+T('T103 提示词:写札记第 11、13 条、折叠规则 i 的新句子;核对提示词', async () => {
+    const P = promptsMod;
+    const C = P.capsulePrompt(5);
+    const s11 = C.split('11. looks 与 calls')[1].split('12. 核对')[0], s13 = C.split('13. conflicts')[1].split('14. threads')[0];
+    check('T103.1 第 11 条 looks:与事实矛盾的外貌不收', s11.includes('原文写的外貌与「不会变的事实」矛盾时,这一条不收进 looks') && s11.indexOf('不收进 looks') < s11.indexOf('calls:这一段原文里'), s11);
+    check('T103.2 第 13 条:固定信息与事实矛盾时以事实为准,只与旧记录不一致的不报', s13.includes('「已记下的固定信息」里某一条若与「不会变的事实」矛盾,那一条是记错了的旧记录,以事实为准') && s13.includes('原文与事实一致、只与那条旧记录不一致时,不报'), s13);
+    const F = P.PROMPT_FOLD_MERGE;
+    const ri = F.split('\ni. ')[1].split('\nj. ')[0];
+    check('T103.3 折叠规则 i:只增不改,唯一的例外是与材料⑧矛盾', ri.startsWith('特征只增不改') && ri.includes('保留已有的,不要改') && ri.includes('唯一的例外:已有的特征与材料⑧「不会变的事实」矛盾时,把那一处改成与事实一致的说法,只改矛盾的那一处,这一行别的内容原样保留') && ri.includes('材料⑦里与事实矛盾的外貌不补进特征') && ri.includes('穿着、临时状态不写进特征'), ri);
+    check('T103.4 折叠规则 4「不要把事实抄进特征」保留', F.includes('不要把它们抄进人物的「特征」或其他分节'));
+    const K = P.PROMPT_FACT_CHECK;
+    check('T103.5 核对提示词:只报直接矛盾、宁可漏、只改矛盾的那一处、输出格式', K.includes('记录核对员') && K.includes('同一个人或同一件东西的同一项固定特征,而说法相反') && K.includes('拿不准就不报,宁可漏') && K.includes('只改矛盾的那一处,其余的字原样保留') && K.includes('不补充事实里别的内容,不润色') && K.includes('{"fixes":[{"id":"编号","to":"改后的整条说法"}]}'));
+    check('T103.6 新增的提示词文字只用中性说法,没有举具体的例子', !/[甲乙丙]|老陈|怀表|灯塔/.test(K) && !/褐色|灰色/.test(C + F + K));
 });
 
 async function runAll() {

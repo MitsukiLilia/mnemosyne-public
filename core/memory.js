@@ -72,7 +72,7 @@ export const pointId = (cap, i) => `${cap.id}:${i}`;
 const POINT_KEY_MAX = 60;
 const POINT_TEXT_MAX = 120;
 const POINT_LINE_MAX = 300; // 台词:t 是「说话人:「原句」」,要留得下整句原话,所以单独放宽
-const POINT_ORIGIN_MAX = 120; // 物品的来历 d
+export const POINT_ORIGIN_MAX = 120; // 物品的来历 d
 const ALIAS_MAX = 4;
 export const ITEM_KIND = '物品';
 /** 能带 due(约在几天后)的类别。 */

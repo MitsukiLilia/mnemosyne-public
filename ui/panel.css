@@ -250,6 +250,9 @@
 .mn-facts .mn-hint { margin: 0 0 8px; }
 .mn-facts-hint { color: var(--accent-strong); }
 .mn-facts .mn-textarea { margin-top: 4px; }
+/* 「核对记录」按钮下面的说明、「按事实改过 N 处」展开后的逐条小字:只调间距,颜色沿用 .mn-hint */
+.mn-facts .mn-btn-row + .mn-hint { margin-top: 6px; }
+.mn-fixes .mn-fix { margin: 0 0 6px; overflow-wrap: anywhere; }
 .mn-cap-date { margin: 2px 0 0; font-size: 12.5px; color: var(--accent-strong); }
 .mn-mini-pin { margin-right: -2px; }
 

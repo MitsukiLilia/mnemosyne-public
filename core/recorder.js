@@ -20,7 +20,7 @@ import {
     dayCount, factsOf, keysOf, normalizeCalls, normalizeConflicts, normalizeDate, normalizeKeys, normalizeLooks, normalizeNow, normalizePoints, normalizeShifts,
     applyThreadReports, openThreads, pruneThreadLit, threadLine, verifyQuotes,
 } from './memory.js';
-import { contextBlocks, dropAlertsOf, makeAlerts, pushAlerts } from './facts.js';
+import { checkFactsAgainstRecords, contextBlocks, dropAlertsOf, makeAlerts, pushAlerts } from './facts.js';
 import { extractRound, normalizeSource, sourceOf } from './extract.js';
 import { clueBlock, prescanClues } from './prescan.js';
 import { status, emitChange, pushNotice, setError, setFoldError } from './bus.js';
@@ -827,6 +827,12 @@ export function clearChatData(ctx) {
 export async function tidyAnchorsExclusive(ctx) {
     ctxRef = ctx;
     return await runExclusive('tidy', async () => await tidyAnchors(ctx));
+}
+
+/** 按事实核对已有的记录(保存事实后自动跑、或长期记忆页的「核对记录」按钮):与记录、折叠、整理锚点互斥。lines 不给 = 全部事实。 */
+export async function checkFactsExclusive(ctx, lines = null) {
+    ctxRef = ctx;
+    return await runExclusive('check', async () => await checkFactsAgainstRecords(ctx, lines));
 }
 
 /** 手动立即折叠(长期记忆页、首页折叠失败条的按钮)。先把连续失败计数清零再试:成功清掉折叠报错,失败照常记录、计数。 */

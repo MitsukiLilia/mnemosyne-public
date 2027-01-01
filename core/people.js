@@ -4,17 +4,17 @@ export const PEOPLE_LIMIT = 8;
 const ALIAS_SPLIT = /[／/()()（）]/;
 const namesOf = (s) => String(s).split(ALIAS_SPLIT).map(x => x.trim()).filter(Boolean);
 
-/** 文本 → [{ names, raw }]。有「### 」标题按标题切;否则兼容旧格式(每行「名字:……」一块)。 */
+/** 文本 → [{ names, raw }]。有「### 」标题按标题切(这时每块多一个 at = 标题在第几行,0 起,按事实改「特征」行时用来找回原位);否则兼容旧格式(每行「名字:……」一块)。 */
 export function parsePeople(text) {
     const src = String(text || '').replace(/\r/g, '');
     const blocks = [];
     if (/^###\s+\S/m.test(src)) {
         let cur = null;
-        for (const line of src.split('\n')) {
+        src.split('\n').forEach((line, i) => {
             const h = line.match(/^###\s+(.+?)\s*$/);
-            if (h) { cur = { names: namesOf(h[1]), raw: line.trim() }; blocks.push(cur); }
+            if (h) { cur = { names: namesOf(h[1]), raw: line.trim(), at: i }; blocks.push(cur); }
             else if (cur && line.trim()) cur.raw += '\n' + line.trim();
-        }
+        });
         return blocks.filter(b => b.names.length);
     }
     for (const line of src.split('\n')) {

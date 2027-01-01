@@ -3,10 +3,10 @@
 
 import { beginEvent, peekData, resolveCapsule, scheduleSave, summary } from '../core/state.js';
 import { DUP_RE, activeAnchors, alertsOf, asText, composeMemory, dayDiff, estimateTokens, factsOf, normalizeDate, pruneAlerts, retiredAnchors, sectionsFromText } from '../core/memory.js';
-import { adoptAlertDate, alertFloorNo, dismissAlert, setFacts } from '../core/facts.js';
+import { adoptAlertDate, alertFloorNo, dismissAlert, fixesOf, setFacts } from '../core/facts.js';
 import { getSettings, saveSettings, currentPresetName, effectiveRecordLang, DEFAULT_SETTINGS } from '../core/settings.js';
 import { pushNotice, status, subscribe } from '../core/bus.js';
-import { clearChatData, clearSkipped, countPending, foldNowExclusive, kick, rewriteCapsule, setSource, skippedList, startBackfill, stopBackfill, tidyAnchorsExclusive } from '../core/recorder.js';
+import { checkFactsExclusive, clearChatData, clearSkipped, countPending, foldNowExclusive, kick, rewriteCapsule, setSource, skippedList, startBackfill, stopBackfill, tidyAnchorsExclusive } from '../core/recorder.js';
 import { editableMemoryText, restoreAnchor, retireAnchor, saveMemoryText, undoFold, undoableCount, unfoldedTokens } from '../core/fold.js';
 import { reconcile, restoreAll } from '../core/hide.js';
 import { PART_KEYS, factsBlockText, injectStats, latestCapNow, refreshInject } from '../core/inject.js';
@@ -92,7 +92,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         editingSec: null, secDraft: '', secFocus: false, peopleOpen: new Set(), peopleIdleOpen: false,
         // 伏笔页:看的是哪一组、展开了哪几条、久未提起的组开没开、收好的显示到第几条(都只在内存里,不进聊天数据)
         thView: 'open', thOpen: new Set(), thKind: '', thIdleOpen: false, thAsideOpen: false, thLimit: 20,
-        editingFacts: false, factsDraft: '', factsHint: '', factsFocus: false, alertsOpen: false,
+        editingFacts: false, factsDraft: '', factsHint: '', factsFocus: false, alertsOpen: false, fixesOpen: false,
         search: newSearch(), // 聊天搜索:全在内存里,面板收起再打开原样还在,切换聊天时清空
         capLimit: 30, memOpen: new Set(), anchorOpen: new Set(), anchorLimits: {}, retiredOpen: false, srcOpen: false, injOpen: false, scan: null, tagScan: null, models: { loading: false, list: [], error: '' }, toast: '',
     };
@@ -511,6 +511,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
     // ── 不会变的事实:长期记忆页最上面,没有长期记忆时也显示 ──
     const FACTS_EMPTY = '写在这里的内容每次都会交给模型,并且优先于记忆里的说法。适合放不会随剧情改变的东西:外貌特征、物品的样子、只有某人能用的称呼、故事开始前的年份。';
     const FACTS_PLACEHOLDER = '一行一条,例如:\n老陈左眼失明\n那只玩偶的眼睛是绣上去的,不是扣子\n故事开始时是星历 300 年,主角 18 岁\n星历 287 年(主角 5 岁)老宅失火';
+    const FACTS_CHECK_HINT = '保存新的事实后,会让模型对照一遍已记下的人物特征和物品外观,把和事实说法相反的改过来。以前钉过、旧记录还错着的,点「核对记录」对全部事实再核一次。';
     const FACTS_PIN_HINT = '已把这条带过来。只留不会变的部分,删掉「现在在哪、谁拿着」这类会变的内容,再保存。';
     /** 节卡头右边的笔:有任何一处在编辑(某一节或事实)时都不显示,同一时间只编辑一处,也免得误点丢了正在改的字。 */
     const secPen = (action, key, label) => (ui.editingSec || ui.editingFacts ? ''
@@ -524,11 +525,24 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 <textarea class="mn-textarea" data-edit="facts" rows="8" placeholder="${esc(FACTS_PLACEHOLDER).replace(/\n/g, '&#10;')}" spellcheck="false">${esc(ui.factsDraft)}</textarea>
                 <div class="mn-btn-row"><button class="mn-btn mn-btn-primary" data-action="save-facts">保存</button><button class="mn-btn" data-action="cancel-facts">取消</button></div>`;
         } else if (list.length) {
-            html += `<div class="mn-tls">${list.map(f => `<div class="mn-tl mn-tl-raw">${pearl}<span class="mn-tl-t">${esc(f)}</span></div>`).join('')}</div>`;
+            html += `<div class="mn-tls">${list.map(f => `<div class="mn-tl mn-tl-raw">${pearl}<span class="mn-tl-t">${esc(f)}</span></div>`).join('')}</div>
+                <div class="mn-btn-row"><button class="mn-btn mn-btn-sm" data-action="check-facts" ${status.busy ? 'disabled' : ''}>${I.ICON_CHECK}<span>${status.busy === 'check' ? '核对中……' : '核对记录'}</span></button></div>
+                <p class="mn-hint">${FACTS_CHECK_HINT}</p>`;
         } else {
             html += `<p class="mn-hint mn-facts-empty">${esc(FACTS_EMPTY)}</p>`;
         }
-        return html + '</section>';
+        return html + fixesHtml(data) + '</section>';
+    }
+    // 按事实改过的记录:只读的一行小字,点开逐条列「谁/什么:改前 → 改后」(最新的在前);不做撤回,要改回去照旧手动编辑人物块
+    const FIX_KIND_LABEL = { look: '特征', 'cap-look': '札记里的外貌', item: '物品外观' };
+    function fixesHtml(data) {
+        const all = fixesOf(data).slice().reverse();
+        if (!all.length) return '';
+        let html = `<button class="mn-link mn-link-l mn-fixes-more" data-action="toggle-fixes" aria-expanded="${ui.fixesOpen}"><span>按事实改过 ${all.length} 处</span><span class="mn-chev${ui.fixesOpen ? ' down' : ''}">${I.ICON_CHEVRON}</span></button>`;
+        if (ui.fixesOpen) {
+            html += `<div class="mn-fixes">${all.map(f => `<p class="mn-hint mn-fix">${esc(f.who)}(${FIX_KIND_LABEL[f.kind] || '记录'}):${esc(f.was)} → ${esc(f.to)}</p>`).join('')}</div>`;
+        }
+        return html;
     }
     /** 把一行带到事实编辑框:追加在原有内容后面,进入编辑状态,不直接保存(由用户看过、删改之后自己点保存)。 */
     function pinToFacts(c, line, hint = '') {
@@ -1087,6 +1101,16 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 return;
             }
             case 'alerts-more': ui.alertsOpen = !ui.alertsOpen; render(); return;
+            case 'toggle-fixes': ui.fixesOpen = !ui.fixesOpen; render(); return;
+            case 'check-facts': {
+                toast('核对中……');
+                try {
+                    const r = await checkFactsExclusive(c);
+                    if (r?.skipped) toast(r.skipped === 'busy' ? '有任务正在进行' : '聊天已变化,没有核对');
+                    else toast(r.fixed ? `已按事实改正 ${r.fixed} 处记录` : '没有发现与事实矛盾的记录');
+                } catch (err) { toast('核对失败:' + (err?.message || err?.error?.message || err) + '。可以再点一次「核对记录」重试'); }
+                render(); return;
+            }
             case 'undo-fold': {
                 const ok = undoFold(c);
                 toast(ok ? `已撤销,还可撤销 ${undoableCount(peekData(c))} 次` : '没有可撤销的折叠');

@@ -1,26 +1,36 @@
-// 用户手写的「不会变的事实」、写札记时给副模型的参照材料、不一致提醒。
+// 用户手写的「不会变的事实」、写札记时给副模型的参照材料、不一致提醒、按事实核对已有的记录。
 // 事实存在聊天数据顶层(data.facts),不属于 data.memory:折叠、撤销、整理锚点、删楼回退、版本链都不碰它;
-// 提醒存在 data.alerts。两个字段都是「没有就当空」,不迁移旧数据。
+// 提醒存在 data.alerts,按事实改过的记录存在 data.fixes。三个字段都是「没有就当空」,不迁移旧数据。
 
-import { assignFloorId, ensureData, idIndex, peekData, resolveCapsule, scheduleSave } from './state.js';
-import { FACTS_PROMPT_LABEL } from './prompts.js';
+import { assignFloorId, ensureData, idIndex, liveMeta, peekData, resolveCapsule, scheduleSave } from './state.js';
+import { FACTS_PROMPT_LABEL, PROMPT_FACT_CHECK } from './prompts.js';
 import {
-    ALERT_MAX, ITEM_KIND, activeAnchors, alertsOf, factsOf, keysOf, normalizeFacts, pruneAlerts, sectionsFromText,
+    ALERT_MAX, ITEM_KIND, POINT_ORIGIN_MAX, activeAnchors, alertsOf, factsOf, keysOf, normalizeFacts, pruneAlerts, rebuildText, sectionsFromText,
 } from './memory.js';
 import { parsePeople } from './people.js';
-import { emitChange } from './bus.js';
+import { emitChange, pushNotice } from './bus.js';
 import { refreshInject } from './inject.js';
+import { getSettings } from './settings.js';
+import { generateJson, llmOptsFrom } from './llm.js';
+// 和 recorder.js 互相引用:两边都只在函数里用对方的导出,模块加载时不碰,所以先加载谁都行
+import { checkFactsExclusive, errText } from './recorder.js';
 
 export { alertsOf, factsOf, pruneAlerts };
 
-/** 写入事实(面板「保存」走这里):规整 → 存 → 重算注入。聊天还没有记忆数据时也能写。返回规整后的数组。 */
+/**
+ * 写入事实(面板「保存」走这里):规整 → 存 → 重算注入。聊天还没有记忆数据时也能写。返回规整后的数组(同步返回)。
+ * 存完之后,这次新增的行(规整后、保存前没有的;改了字的行算新增,删掉的不管)拿去核对已有的记录,见 autoCheckFacts;核对在后面异步跑,不挡保存。
+ */
 export function setFacts(ctx, lines) {
     const data = ensureData(ctx);
+    const before = factsOf(data);
     const list = normalizeFacts(lines);
     if (list.length) data.facts = list; else delete data.facts;
     scheduleSave(ctx);
     refreshInject(ctx);
     emitChange();
+    const added = list.filter(x => !before.includes(x));
+    if (added.length) autoCheckFacts(ctx, added);
     return list;
 }
 
@@ -190,4 +200,179 @@ export function adoptAlertDate(ctx, id) {
     refreshInject(ctx);
     emitChange();
     return true;
+}
+
+// ── 按事实核对已有的记录 ──
+// 起因:正文把某个人的固定外貌写错过一次,错的说法进了人物块的「特征」行(或札记的 looks、物品的 d)。
+// 用户后来把对的钉成事实,可记错的那条没人改,写札记时副模型又拿正文去对它,同一条提醒反复报。
+// 所以保存事实后(或用户点「核对记录」)让副模型看一眼:已记下的固定信息里有没有和事实直接矛盾的,有就改过来。
+// 只改三类「固定不变的东西」:人物块的「特征」行、未折叠札记的 looks、物品的 d(生效锚点里的 + 未折叠札记里的)。
+// 已折叠札记的 looks 不动(它们已经并进人物块;以后要靠它们找回是哪几楼写错的)。札记正文、前情、时间线都不碰,更不碰聊天正文。
+
+export const FIX_MAX = 50;          // data.fixes 只留最新这么多条
+export const FIX_LOOK_MAX = 60;     // looks 的 t
+export const FIX_ITEM_MAX = POINT_ORIGIN_MAX; // 物品的 d(和写札记时的上限一致)
+export const FIX_FACT_MAX = 200;    // 记进 fixes 的事实文字
+export const CHECK_ITEMS_MAX = 100; // 物品超过这么多条时,只给名字或关键词出现在事实文字里的
+
+/** 读:没有这个字段、或不是数组,都当空。 */
+export const fixesOf = (data) => (Array.isArray(data?.fixes) ? data.fixes.filter(x => x && typeof x === 'object') : []);
+
+const FEATURE_RE = /^(\s*特征\s*[:：]\s*)(.*?)\s*$/;
+
+/**
+ * 核对对象(每条 { id, kind, who, was, names, ... }):
+ *   look     = 人物块的「特征」行(line = 它在人物一节里是第几行);只认「### 名字」格式的人物块,旧的单行格式里没有特征行;
+ *   cap-look = 未折叠札记的 looks(cap、look 是对象本身,落库时直接改 look.t);
+ *   item     = 物品的 d(cap、p 是对象本身,落库时直接改 p.d):生效锚点里的落到它来源的那个点上,加上未折叠札记里的物品必留点。
+ * 编号是程序临时编的:P1、P2…(特征行)、L1…(looks)、I1…(物品),只在这一次请求里有效。
+ * factText = 这次要核对的事实拼起来的文字,只在物品太多时用来筛。
+ */
+export function checkTargets(data, factText = '') {
+    const out = [];
+    if (!data) return out;
+    const mem = data.memory;
+    const people = mem ? String((mem.sections || sectionsFromText(mem.text)).people || '') : ''; // 旧存档可能只有全文
+    const blocks = parsePeople(people);
+    const aliasesOf = (who) => blocks.find(b => b.names.includes(who))?.names || [who];
+    if (blocks.some(b => Number.isInteger(b.at))) {
+        const lines = people.split('\n');
+        let n = 0;
+        for (const b of blocks) {
+            if (!Number.isInteger(b.at)) continue;
+            for (let i = b.at + 1; i < lines.length && !/^###\s+/.test(lines[i]); i++) {
+                const m = lines[i].replace(/\r$/, '').match(FEATURE_RE);
+                if (!m || !m[2]) continue;
+                out.push({ id: `P${++n}`, kind: 'look', who: b.names[0], names: b.names, was: m[2], line: i });
+                break; // 每人只认第一条有内容的特征行(和 fixedInfoBlock 一致)
+            }
+        }
+    }
+    let nl = 0;
+    for (const cap of data.capsules || []) {
+        if (cap.folded || !Array.isArray(cap.looks)) continue;
+        for (const look of cap.looks) {
+            if (look?.who && look.t) out.push({ id: `L${++nl}`, kind: 'cap-look', who: look.who, names: aliasesOf(look.who), was: look.t, cap, look });
+        }
+    }
+    const items = [];
+    const itemOf = (cap, p) => ({ kind: 'item', who: keysOf(p)[0] || p.t, names: [...keysOf(p), p.t], was: p.d, cap, p });
+    for (const a of activeAnchors(data)) if (a.k === ITEM_KIND && a.d && a.p) items.push(itemOf(a.cap, a.p));
+    for (const cap of data.capsules || []) {
+        if (cap.folded || !Array.isArray(cap.points)) continue;
+        for (const p of cap.points) if (p?.k === ITEM_KIND && p.d) items.push(itemOf(cap, p));
+    }
+    const picked = items.length > CHECK_ITEMS_MAX ? items.filter(it => it.names.some(n => n && factText.includes(n))) : items;
+    picked.slice(0, CHECK_ITEMS_MAX).forEach((it, i) => out.push({ id: `I${i + 1}`, ...it }));
+    return out;
+}
+
+/** 给副模型看的行:`[编号] 名字:说法`;物品的名字用短条 t(和「已记下的固定信息」里的写法一样)。 */
+const targetLine = (t) => `[${t.id}] ${t.kind === 'item' ? t.p.t : t.who}:${t.was}`;
+
+const fixLine = (v) => String(v ?? '').replace(/\s+/g, ' ').trim();
+
+/** 这条对象现在是不是还和发请求时一样(等待期间用户可能删了札记、手动改了字)。特征行由调用方看 data.memory 有没有被换掉。 */
+function targetIntact(data, t) {
+    if (t.kind === 'look') return true;
+    if (!data.capsules.includes(t.cap)) return false;
+    if (t.kind === 'cap-look') return !t.cap.folded && Array.isArray(t.cap.looks) && t.cap.looks.includes(t.look) && t.look.t === t.was;
+    return Array.isArray(t.cap.points) && t.cap.points.includes(t.p) && t.p.d === t.was;
+}
+
+/**
+ * 按事实核对已有的记录(不带互斥,外面由 recorder.js 的 checkFactsExclusive 包一层,和记录、折叠、整理锚点排队用同一把锁)。
+ * lines = 要核对的事实行;不给就是全部事实。没有事实或没有核对对象:不发请求,返回 { fixed: 0, none: true }。
+ * 过期:聊天换了、长期记忆在等待期间被换掉、这几行事实已经不在了 → 整次放弃,返回 { skipped: 'stale' };
+ *      只是个别对象变了(札记被删、被手动改过)→ 只丢掉那几条,其余照改。
+ * 请求失败往外抛,由调用方提示;事实早已存好,这里什么都不回滚。成功返回 { fixed: 改了几处 }。
+ */
+export async function checkFactsAgainstRecords(ctx, lines = null) {
+    const data = peekData(ctx);
+    const all = factsOf(data);
+    const facts = lines ? normalizeFacts(lines).filter(x => all.includes(x)) : all;
+    if (!facts.length) return { fixed: 0, none: true };
+    const factText = facts.join('\n');
+    const targets = checkTargets(data, factText);
+    if (!targets.length) return { fixed: 0, none: true };
+    const settings = getSettings(ctx);
+    const meta = ctx.chatMetadata;
+    const mem = data.memory;
+    const user = `【要核对的事实(用户确认)】\n${facts.map(x => `- ${x}`).join('\n')}\n\n【已记下的固定信息】\n${targets.map(targetLine).join('\n')}`;
+    const out = await generateJson(ctx, PROMPT_FACT_CHECK, user, { ...llmOptsFrom(ctx, settings), alias: 'factcheck' });
+    if (liveMeta(ctx) !== meta || peekData(ctx) !== data || data.memory !== mem) return { skipped: 'stale' };
+    const now = factsOf(data);
+    if (!facts.every(x => now.includes(x))) return { skipped: 'stale' }; // 等待期间这几行事实被改掉或删掉了:照旧的事实改记录就不对了
+
+    // 校验每条 fix:编号存在、同一个编号只认第一条、to 非空、和原文不同、不超过原字段的上限、对象还是发请求时的样子
+    const byId = new Map(targets.map(t => [t.id, t]));
+    const todo = [];
+    for (const it of Array.isArray(out?.fixes) ? out.fixes : []) {
+        const t = byId.get(String(it?.id ?? '').trim().replace(/^\[|\]$/g, ''));
+        if (!t) continue;
+        let to = fixLine(it.to);
+        // 模型把「名字:」也抄了回来:去掉,只留说法
+        for (const n of [t.kind === 'item' ? t.p.t : '', ...t.names]) {
+            if (n && (to.startsWith(`${n}:`) || to.startsWith(`${n}：`))) { to = to.slice(n.length + 1).trim(); break; }
+        }
+        if (!to || to === t.was) continue;
+        if (t.kind === 'cap-look' && to.length > FIX_LOOK_MAX) continue;
+        if (t.kind === 'item' && to.length > FIX_ITEM_MAX) continue;
+        if (!targetIntact(data, t)) continue;
+        byId.delete(t.id);
+        todo.push({ t, to });
+    }
+    if (!todo.length) return { fixed: 0 };
+
+    // ── 同步提交 ──
+    const ts = Date.now();
+    // 模型只回编号和改后的文字,对不回是哪一行事实:只核对一行时就是那一行,多行时记这次核对的全部行
+    const fact = (facts.length === 1 ? facts[0] : facts.join(';')).slice(0, FIX_FACT_MAX);
+    const lookFixes = todo.filter(x => x.t.kind === 'look');
+    if (lookFixes.length) {
+        // 只换那个人的「特征」这一行(行首的「特征:」原样留着),人物一节其余的字一个不动;
+        // memory 换成新对象(和整理锚点一样:别处正等着的请求能看出长期记忆被改过),全文由 rebuildText 重算;不往版本链里压版本
+        const sections = mem.sections || sectionsFromText(mem.text);
+        const pl = String(sections.people || '').split('\n');
+        for (const { t, to } of lookFixes) {
+            const cr = pl[t.line].endsWith('\r') ? '\r' : '';
+            pl[t.line] = pl[t.line].replace(/\r$/, '').replace(FEATURE_RE, (m, head) => head + to) + cr;
+        }
+        data.memory = { ...mem, sections: { ...sections, people: pl.join('\n') } };
+    }
+    for (const { t, to } of todo) {
+        if (t.kind === 'cap-look') t.look.t = to;
+        else if (t.kind === 'item') t.p.d = to;
+    }
+    if (data.memory?.sections) rebuildText(data); // 物品的 d 也写在全文的锚点行里
+    const log = fixesOf(data).concat(todo.map(({ t, to }) => ({ ts, fact, kind: t.kind, who: t.who, ...(t.kind === 'look' ? {} : { capId: t.cap.id }), was: t.was, to })));
+    data.fixes = log.length > FIX_MAX ? log.slice(log.length - FIX_MAX) : log;
+    // 对应的还没处理的提醒一并清掉:同一个人或物,并且提醒里「记下的说法」出自改前的那段文字
+    // (提醒的 was 常是副模型从整行特征里截出来的一小段,所以认包含,不要求全等;两个字以下的不认)。比对不上的不清,不猜
+    if (Array.isArray(data.alerts) && data.alerts.length) {
+        const from = (w, old) => w.length >= 2 && (old.includes(w) || w.includes(old));
+        const hit = (a) => a?.kind === 'attr' && todo.some(({ t }) => t.names.includes(String(a.about || '').trim()) && from(nrm(a.was), nrm(t.was)));
+        const keep = data.alerts.filter(a => !hit(a));
+        if (keep.length !== data.alerts.length) data.alerts = keep;
+    }
+    scheduleSave(ctx);
+    refreshInject(ctx);
+    emitChange();
+    return { fixed: todo.length };
+}
+
+/**
+ * 保存事实后自动核对新增的行。改了东西才提示一句;没改、没对象不出声。
+ * 插件关着时不跑(关着就不该自己发请求);有别的任务在跑时这次不核对,提示里说明可以手动再点。
+ */
+function autoCheckFacts(ctx, added) {
+    if (!getSettings(ctx).enabled) return;
+    if (!checkTargets(peekData(ctx), added.join('\n')).length) return; // 没有核对对象:不发请求,也不占互斥
+    checkFactsExclusive(ctx, added).then((r) => {
+        if (r?.skipped === 'busy') pushNotice('事实已保存。有任务正在进行,这次没有按新的事实核对已有的记录;等它结束后可以在长期记忆页点「核对记录」');
+        else if (r?.fixed) pushNotice(`已按事实改正 ${r.fixed} 处记录`);
+    }).catch((err) => {
+        console.warn('[Mnemosyne] 按事实核对记录失败', err);
+        pushNotice(`事实已保存,但核对已有的记录时请求失败:${errText(err)}。可以在长期记忆页点「核对记录」重试`);
+    });
 }
