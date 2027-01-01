@@ -3,10 +3,11 @@
 
 import { beginEvent, peekData, resolveCapsule, scheduleSave, summary } from '../core/state.js';
 import { DUP_RE, activeAnchors, alertsOf, asText, composeMemory, dayDiff, estimateTokens, factsOf, normalizeDate, pruneAlerts, retiredAnchors, sectionsFromText } from '../core/memory.js';
-import { adoptAlertDate, alertFloorNo, dismissAlert, fixesOf, setFacts } from '../core/facts.js';
+import { addFacts, adoptAlertDate, alertFloorNo, dismissAlert, editFact, fixesOf, removeFact } from '../core/facts.js';
 import { getSettings, saveSettings, currentPresetName, effectiveRecordLang, DEFAULT_SETTINGS } from '../core/settings.js';
 import { pushNotice, status, subscribe } from '../core/bus.js';
-import { checkFactsExclusive, clearChatData, clearSkipped, countPending, foldNowExclusive, kick, rewriteCapsule, setSource, skippedList, startBackfill, stopBackfill, tidyAnchorsExclusive } from '../core/recorder.js';
+import { checkFactsExclusive, clearChatData, clearSkipped, countPending, foldNowExclusive, kick, rewriteCapsule, scanTextFixExclusive, setSource, skippedList, startBackfill, stopBackfill, tidyAnchorsExclusive } from '../core/recorder.js';
+import { applyTextFix, fixesForFact, oneLine, planTextFix, skipTextFix, stopTextFix, textEditsOf, textFixFloor, textFixOf, textFixTargets, undoTextFix, unskipTextFix } from '../core/textfix.js';
 import { editableMemoryText, restoreAnchor, retireAnchor, saveMemoryText, undoFold, undoableCount, unfoldedTokens } from '../core/fold.js';
 import { reconcile, restoreAll } from '../core/hide.js';
 import { PART_KEYS, factsBlockText, injectStats, latestCapNow, refreshInject } from '../core/inject.js';
@@ -47,6 +48,8 @@ const pearl = '<span class="mn-pearl" aria-hidden="true"></span>';
 // 楼号渲染成小按钮,点了跳到那一楼(data-floor 是 0 起的楼层下标;范围整个是一个按钮,跳到起始楼)。
 // 面板里写出来的楼号一律从 1 起:「第 N 楼」和长期记忆里的「#N」是同一套数,下标 = N - 1。
 const floorBtn = (index, label) => `<button class="mn-floor" data-action="jump" data-floor="${Number(index)}">${esc(label)}</button>`;
+/** 同上,跳到之后尽力把含 find 的那一处放到屏幕中间(原文修正的条目用:find 是那一句原文)。 */
+const floorBtnFind = (index, label, find, cls = 'mn-floor') => `<button class="${cls}" data-action="jump" data-floor="${Number(index)}" data-find="${esc(find)}">${esc(label)}</button>`;
 const rangeLabel = (fi, ti) => (fi === ti ? `第 ${fi + 1} 楼` : `第 ${fi + 1}–${ti + 1} 楼`);
 /** 「#12」「#12–14」这样的标签 → 按钮;认不出数字就照原样输出文字。 */
 const hashBtn = (label) => { const m = String(label || '').match(/#(\d+)/); return m ? floorBtn(Number(m[1]) - 1, label) : esc(label); };
@@ -71,6 +74,8 @@ const SEARCH_PAGE = 50;   // 结果先显示这么多楼
 const SNIPPETS_SHOWN = 3; // 每楼先显示这么多条摘录
 const NOTE_HITS_SHOWN = 8;
 const newSearch = () => ({ open: false, q: '', results: null, total: 0, noteHits: [], desc: false, all: false, cards: new Set(), last: null, busy: false, seq: 0, backTop: 0 });
+// 「原文修正」视图的状态:查的是哪条事实、报过数还没点「开始」的那份计划、各条建议句里用户正在改的字。清单本身在聊天数据里(data.textFix)。
+const newTextFix = () => ({ open: false, fact: '', plan: null, drafts: new Map(), backTop: 0 });
 
 const TABS = [
     { id: 'home', label: '首页', icon: I.ICON_HOME },
@@ -92,8 +97,11 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         editingSec: null, secDraft: '', secFocus: false, peopleOpen: new Set(), peopleIdleOpen: false,
         // 伏笔页:看的是哪一组、展开了哪几条、久未提起的组开没开、收好的显示到第几条(都只在内存里,不进聊天数据)
         thView: 'open', thOpen: new Set(), thKind: '', thIdleOpen: false, thAsideOpen: false, thLimit: 20,
-        editingFacts: false, factsDraft: '', factsHint: '', factsFocus: false, alertsOpen: false, fixesOpen: false,
+        // 事实块一条一条操作:factEdit / factDel = 正在改、正在确认删除的那一条的文字(没有就是 null),同一时间只改一条;
+        // factAdd = 最下面输入框里的字(从提醒、锚点钉过来的也先放在这里,用户自己点「添加」)
+        factEdit: null, factDraft: '', factEditFocus: false, factDel: null, factAdd: '', factsHint: '', factsFocus: false, alertsOpen: false, fixesOpen: false, teditsOpen: false,
         search: newSearch(), // 聊天搜索:全在内存里,面板收起再打开原样还在,切换聊天时清空
+        tf: newTextFix(),
         capLimit: 30, memOpen: new Set(), anchorOpen: new Set(), anchorLimits: {}, retiredOpen: false, srcOpen: false, injOpen: false, scan: null, tagScan: null, models: { loading: false, list: [], error: '' }, toast: '',
     };
 
@@ -510,28 +518,49 @@ export function createPanel({ getCtx, onSettingsChanged }) {
 
     // ── 不会变的事实:长期记忆页最上面,没有长期记忆时也显示 ──
     const FACTS_EMPTY = '写在这里的内容每次都会交给模型,并且优先于记忆里的说法。适合放不会随剧情改变的东西:外貌特征、物品的样子、只有某人能用的称呼、故事开始前的年份。';
-    const FACTS_PLACEHOLDER = '一行一条,例如:\n老陈左眼失明\n那只玩偶的眼睛是绣上去的,不是扣子\n故事开始时是星历 300 年,主角 18 岁\n星历 287 年(主角 5 岁)老宅失火';
-    const FACTS_CHECK_HINT = '保存新的事实后,会让模型对照一遍已记下的人物特征和物品外观,把和事实说法相反的改过来。以前钉过、旧记录还错着的,点「核对记录」对全部事实再核一次。';
-    const FACTS_PIN_HINT = '已把这条带过来。只留不会变的部分,删掉「现在在哪、谁拿着」这类会变的内容,再保存。';
-    /** 节卡头右边的笔:有任何一处在编辑(某一节或事实)时都不显示,同一时间只编辑一处,也免得误点丢了正在改的字。 */
-    const secPen = (action, key, label) => (ui.editingSec || ui.editingFacts ? ''
+    // 最下面那个输入框:平时只有一行高,和「添加」并排(样子像列表的下一行);字多了、贴进好几行时自己长高
+    const FACTS_PLACEHOLDER = '加一条,例如:老陈左眼失明';
+    const FACTS_ADD_MORE = '再加一条';
+    const FACTS_CHECK_HINT = '添加或改动事实后,会让模型对照一遍已记下的人物特征和物品外观,把和事实说法相反的改过来。以前钉过、旧记录还错着的,点「核对记录」对全部事实再核一次。';
+    const FACTS_PIN_HINT = '已把这条带过来。只留不会变的部分,删掉「现在在哪、谁拿着」这类会变的内容,再点「添加」。';
+    /** 节卡头右边的笔:有任何一处在编辑(某一节或某一条事实)时都不显示,同一时间只编辑一处,也免得误点丢了正在改的字。 */
+    const secPen = (action, key, label) => (ui.editingSec || ui.factEdit !== null ? ''
         : `<button class="mn-linkbtn mn-sec-pen" data-action="${action}"${key ? ` data-key="${key}"` : ''} aria-label="编辑${esc(label)}" title="编辑">${I.ICON_PEN}</button>`);
+    /**
+     * 事实一条一行:文字完整显示;右边依次是「查写错的原文」(只有按这条事实改正过记录的才有)、笔、叉。
+     * 点笔这一行原地变成输入框;点叉原地变成「删除这一条?」。正在改某一条(或某一节)时,别的行不显示这三个按钮。
+     */
+    function factRow(data, f, k) {
+        if (ui.factEdit === f) {
+            return `<div class="mn-fact mn-fact-editing" data-fact="${k}"><textarea class="mn-textarea mn-fact-ta" data-edit="fact" data-grow="1" rows="1" spellcheck="false">${esc(ui.factDraft)}</textarea>
+                <div class="mn-btn-row"><button class="mn-btn mn-btn-sm mn-btn-primary" data-action="fact-save">保存</button><button class="mn-btn mn-btn-sm" data-action="fact-cancel">取消</button></div></div>`;
+        }
+        const text = `${pearl}<span class="mn-tl-t">${esc(f)}</span>`;
+        if (ui.factDel === f) {
+            return `<div class="mn-fact mn-fact-del" data-fact="${k}"><div class="mn-tl mn-tl-raw">${text}</div>
+                <div class="mn-fact-ask"><span>删除这一条?</span><button class="mn-btn mn-btn-sm mn-btn-danger" data-action="fact-del-ok" data-k="${k}">删除</button><button class="mn-btn mn-btn-sm" data-action="fact-del-no">取消</button></div></div>`;
+        }
+        let tools = '';
+        if (ui.factEdit === null && !ui.editingSec) {
+            tools = (fixesForFact(data, f).length ? `<button class="mn-mini mn-fact-fix" data-action="tf-open" data-k="${k}" aria-label="查写错的原文" title="查写错的原文">${I.ICON_FIXTEXT}</button>` : '')
+                + `<button class="mn-mini" data-action="fact-edit" data-k="${k}" aria-label="改这一条" title="改这一条">${I.ICON_PEN}</button>`
+                + `<button class="mn-mini" data-action="fact-del" data-k="${k}" aria-label="删这一条" title="删这一条">${I.ICON_CLOSE}</button>`;
+        }
+        return `<div class="mn-fact mn-tl mn-tl-raw" data-fact="${k}">${text}${tools}</div>`;
+    }
     function factsBlock(c, data) {
         const list = factsOf(data);
         const tok = list.length ? estimateTokens(factsBlockText(list)) : 0;
-        let html = `<section class="mn-sec mn-facts" data-block="facts">${secHead('不会变的事实', secPen('edit-facts', '', '不会变的事实'))}<p class="mn-sec-sub">${list.length} 条 · 约 ${tok} token</p>`;
-        if (ui.editingFacts) {
-            html += `${ui.factsHint ? `<p class="mn-hint mn-facts-hint">${esc(ui.factsHint)}</p>` : ''}
-                <textarea class="mn-textarea" data-edit="facts" rows="8" placeholder="${esc(FACTS_PLACEHOLDER).replace(/\n/g, '&#10;')}" spellcheck="false">${esc(ui.factsDraft)}</textarea>
-                <div class="mn-btn-row"><button class="mn-btn mn-btn-primary" data-action="save-facts">保存</button><button class="mn-btn" data-action="cancel-facts">取消</button></div>`;
-        } else if (list.length) {
-            html += `<div class="mn-tls">${list.map(f => `<div class="mn-tl mn-tl-raw">${pearl}<span class="mn-tl-t">${esc(f)}</span></div>`).join('')}</div>
-                <div class="mn-btn-row"><button class="mn-btn mn-btn-sm" data-action="check-facts" ${status.busy ? 'disabled' : ''}>${I.ICON_CHECK}<span>${status.busy === 'check' ? '核对中……' : '核对记录'}</span></button></div>
+        let html = `<section class="mn-sec mn-facts" data-block="facts">${secHead('不会变的事实')}<p class="mn-sec-sub">${list.length} 条 · 约 ${tok} token</p>`;
+        html += list.length ? `<div class="mn-tls mn-fact-list">${list.map((f, k) => factRow(data, f, k)).join('')}</div>` : `<p class="mn-hint mn-facts-empty">${esc(FACTS_EMPTY)}</p>`;
+        // 最下面:加新的。有换行时每行算一条;从提醒、锚点钉过来的也先填在这里
+        html += `${ui.factsHint ? `<p class="mn-hint mn-facts-hint">${esc(ui.factsHint)}</p>` : ''}
+            <div class="mn-fact-addrow"><textarea class="mn-textarea mn-fact-add" data-edit="fact-add" data-grow="1" rows="1" placeholder="${esc(list.length ? FACTS_ADD_MORE : FACTS_PLACEHOLDER)}" spellcheck="false">${esc(ui.factAdd)}</textarea><button class="mn-btn mn-btn-sm mn-btn-primary" data-action="fact-add">添加</button></div>`;
+        if (list.length && ui.factEdit === null) {
+            html += `<div class="mn-btn-row mn-facts-check"><button class="mn-btn mn-btn-sm" data-action="check-facts" ${status.busy ? 'disabled' : ''}>${I.ICON_CHECK}<span>${status.busy === 'check' ? '核对中……' : '核对记录'}</span></button></div>
                 <p class="mn-hint">${FACTS_CHECK_HINT}</p>`;
-        } else {
-            html += `<p class="mn-hint mn-facts-empty">${esc(FACTS_EMPTY)}</p>`;
         }
-        return html + fixesHtml(data) + '</section>';
+        return html + fixesHtml(data) + textEditsHtml(c, data) + '</section>';
     }
     // 按事实改过的记录:只读的一行小字,点开逐条列「谁/什么:改前 → 改后」(最新的在前);不做撤回,要改回去照旧手动编辑人物块
     const FIX_KIND_LABEL = { look: '特征', 'cap-look': '札记里的外貌', item: '物品外观' };
@@ -544,15 +573,105 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         }
         return html;
     }
-    /** 把一行带到事实编辑框:追加在原有内容后面,进入编辑状态,不直接保存(由用户看过、删改之后自己点保存)。 */
+    // 原文修正改过的正文(留底):同样一行小字,点开逐条列「第几楼:改前 → 改后」(最新的在前),楼号可点,每条可以撤回。事实块和原文修正视图里各放一份
+    function textEditsHtml(c, data) {
+        const all = textEditsOf(data).slice().reverse();
+        if (!all.length) return '';
+        let html = `<button class="mn-link mn-link-l mn-fixes-more mn-tedits-more" data-action="toggle-tedits" aria-expanded="${ui.teditsOpen}"><span>原文改过 ${all.length} 处</span><span class="mn-chev${ui.teditsOpen ? ' down' : ''}">${I.ICON_CHEVRON}</span></button>`;
+        if (ui.teditsOpen) {
+            html += `<div class="mn-fixes mn-tedits">${all.map((e) => {
+                const i = textFixFloor(c, e);
+                return `<div class="mn-tedit"><p class="mn-hint mn-fix">${i >= 0 ? floorBtnFind(i, `第 ${i + 1} 楼`, e.after) : '(这一楼已经不在了)'}${esc(e.before)} → ${esc(e.after)}</p>${i >= 0 ? `<button class="mn-linkbtn" data-action="tf-undo" data-id="${esc(e.id)}">撤回</button>` : ''}</div>`;
+            }).join('')}</div>`;
+        }
+        return html;
+    }
+    /** 把一行带到事实块最下面的输入框:接在框里已有的字后面,跳到长期记忆页并聚焦,不直接加进去(由用户看过、删改之后自己点「添加」)。 */
     function pinToFacts(c, line, hint = '') {
-        const cur = ui.editingFacts ? ui.factsDraft : factsOf(peekData(c)).join('\n');
-        const base = cur.replace(/\s+$/, '');
-        ui.factsDraft = base ? `${base}\n${line}` : line;
-        ui.editingFacts = true; ui.factsHint = hint; ui.factsFocus = true; ui.editingSec = null; ui.editingCap = null;
+        const base = ui.factAdd.replace(/\s+$/, '');
+        ui.factAdd = base ? `${base}\n${line}` : line;
+        ui.factsHint = hint; ui.factsFocus = true; ui.factEdit = null; ui.factDel = null; ui.editingSec = null; ui.editingCap = null;
+        ui.tf.open = false;
         page = 'memory';
         render();
     }
+
+    // ── 原文修正:从某条事实旁的「查写错的原文」进来,主区域换成这个视图(写法同搜索视图),页签栏不变 ──
+    const TF_INTRO = '让模型读一遍可能写错的楼,列出和这条事实矛盾的句子。每一条都要你点「照改」才会写进那一楼的正文;只改当前显示的那个回复版本,改了可以撤回。';
+    const tfValid = (text, quote) => { const t = oneLine(text); return !!t && t !== quote; };
+    function textFixItem(c, data, it) {
+        const i = textFixFloor(c, it);
+        const gone = i < 0;
+        const head = gone ? '<span class="mn-tf-no">这一楼已经不在了</span>' : floorBtnFind(i, `第 ${i + 1} 楼`, it.state === 'done' ? it.applied : it.quote);
+        const jump = gone ? '' : floorBtnFind(i, '跳到这一楼', it.state === 'done' ? it.applied : it.quote, 'mn-btn mn-btn-sm');
+        const id = esc(it.id);
+        let body;
+        if (it.state === 'done') {
+            const edit = textEditsOf(data).find(e => e.item === it.id);
+            body = `<p class="mn-tf-q"><small>改前</small>${esc(it.quote)}</p><p class="mn-tf-q mn-tf-after"><small>改后</small>${esc(it.applied)}</p>
+                <div class="mn-btn-row">${edit && !gone ? `<button class="mn-btn mn-btn-sm" data-action="tf-undo" data-id="${esc(edit.id)}">${I.ICON_UNDO}<span>撤回</span></button>` : ''}${jump}</div>`;
+        } else if (it.state === 'skipped') {
+            body = `<p class="mn-tf-q"><small>原句</small>${esc(it.quote)}</p><p class="mn-hint">已选「不改」。</p>
+                <div class="mn-btn-row"><button class="mn-btn mn-btn-sm" data-action="tf-unskip" data-id="${id}">放回去再看</button></div>`;
+        } else if (gone) {
+            body = `<p class="mn-tf-q"><small>原句</small>${esc(it.quote)}</p>`;
+        } else if (!it.canReplace) {
+            body = `<p class="mn-tf-q"><small>原句</small>${esc(it.quote)}</p><p class="mn-hint mn-tf-cant">原句在这一楼里对不上(或不止一处),只能过去手改。</p>
+                <div class="mn-btn-row">${jump}<button class="mn-btn mn-btn-sm" data-action="tf-skip" data-id="${id}">不改</button></div>`;
+        } else {
+            const draft = ui.tf.drafts.has(it.id) ? ui.tf.drafts.get(it.id) : it.to;
+            body = `<p class="mn-tf-q"><small>原句</small>${esc(it.quote)}</p>
+                <label class="mn-tf-to"><small>改成</small><textarea class="mn-textarea mn-tf-ta" data-edit="tf-to" data-id="${id}" data-grow="1" rows="1" spellcheck="false">${esc(draft)}</textarea></label>
+                ${it.to ? '' : '<p class="mn-hint mn-tf-noto">模型没有给出建议,可以自己写。</p>'}
+                <div class="mn-btn-row"><button class="mn-btn mn-btn-sm mn-btn-primary" data-action="tf-apply" data-id="${id}" ${tfValid(draft, it.quote) ? '' : 'disabled'}>${I.ICON_CHECK}<span>照改</span></button><button class="mn-btn mn-btn-sm" data-action="tf-skip" data-id="${id}">不改</button>${jump}</div>`;
+        }
+        return `<section class="mn-tf-item${gone || it.state === 'skipped' ? ' off' : ''}" data-item="${id}" data-state="${gone ? 'gone' : esc(it.state)}"><div class="mn-tf-head">${head}</div>${body}</section>`;
+    }
+    function textFixPage(c) {
+        const tv = ui.tf;
+        const data = peekData(c);
+        const fact = tv.fact;
+        let html = `<div class="mn-sr-bar mn-tf-bar"><button class="mn-btn mn-btn-sm mn-tf-back" data-action="tf-close">${I.ICON_CHEVRON}<span>返回</span></button><span class="mn-tf-title">原文修正</span></div>`;
+        const tgt = textFixTargets(data, fact);
+        if (!factsOf(data).includes(fact) || !tgt.fixes.length) return html + '<p class="mn-sr-state">这条事实已经不在了,或者没有按它改正过的记录。</p>' + textEditsHtml(c, data);
+        html += `<section class="mn-tf-fact"><p class="mn-tf-q"><small>事实</small>${esc(fact)}</p><p class="mn-tf-q"><small>记录里曾经记成</small>${esc(tgt.was.join(';'))}</p><p class="mn-hint">${TF_INTRO}</p></section>`;
+        const list = textFixOf(data);
+        const mine = list && list.fact === fact ? list : null;
+        const scanning = status.busy === 'textfix' && !!status.textfix;
+        const plan = tv.plan;
+        if (scanning) {
+            const st = status.textfix;
+            html += `<section class="mn-tf-plan"><p>正在读原文:第 ${st.batch} / ${st.batches} 次请求……</p><div class="mn-btn-row"><button class="mn-btn mn-btn-sm" data-action="tf-stop" ${st.stop ? 'disabled' : ''}>${I.ICON_STOP}<span>${st.stop ? '这一次回来就停' : '停'}</span></button></div></section>`;
+        } else if (plan) {
+            // 发请求之前先报数:点了「开始」才发
+            const who = esc(plan.names.join('、'));
+            html += '<section class="mn-tf-plan">';
+            if (!plan.floors) {
+                html += `<p>${plan.wide ? '整个聊天' : '默认范围(记过这件事的札记覆盖的楼,加上还没记录的楼)'}里,没有写到「${who}」的角色回复。</p>
+                    <div class="mn-btn-row">${plan.wide ? '' : '<button class="mn-btn mn-btn-sm" data-action="tf-plan" data-wide="1">扩大范围</button>'}${mine ? '<button class="mn-btn mn-btn-sm" data-action="tf-plan-cancel">取消</button>' : ''}</div>`;
+            } else {
+                const left = list ? list.items.filter(x => x.state === 'open').length : 0;
+                html += `<p>${plan.wide ? '扩大范围(全部角色回复里写到「' + who + '」的楼):' : ''}要读 ${plan.floors} 楼,大约分 ${plan.batches} 次请求。</p>
+                    ${left ? `<p class="mn-hint mn-tf-warn">上一次的清单里还有 ${left} 条没处理,开始后会被这一次的清单盖掉。</p>` : ''}
+                    ${status.busy ? '<p class="mn-hint">有任务正在进行,等它结束再开始。</p>' : ''}
+                    <div class="mn-btn-row"><button class="mn-btn mn-btn-sm mn-btn-primary" data-action="tf-start" ${status.busy ? 'disabled' : ''}>${I.ICON_PLAY}<span>开始</span></button>${mine ? '<button class="mn-btn mn-btn-sm" data-action="tf-plan-cancel">取消</button>' : ''}</div>`;
+            }
+            html += '</section>';
+        }
+        if (mine) {
+            beginEvent(c);
+            // 按楼号顺序;楼已经不在了的排在后面;点了「不改」的收到最底下
+            const rank = (it) => (it.state === 'skipped' ? 2 : textFixFloor(c, it) < 0 ? 1 : 0);
+            const rows = mine.items.map((it, k) => ({ it, k })).sort((a, b) => rank(a.it) - rank(b.it) || textFixFloor(c, a.it) - textFixFloor(c, b.it) || a.k - b.k).map(x => x.it);
+            const open = mine.items.filter(x => x.state === 'open').length;
+            html += `<p class="mn-sec-sub mn-tf-sum">读了 ${Number(mine.floors) || 0} 楼,列出 ${mine.items.length} 处${mine.items.length ? ` · 还有 ${open} 处没处理` : ''} · ${fmtTime(mine.ts)}</p>`;
+            html += rows.length ? rows.map(it => textFixItem(c, data, it)).join('') : '<p class="mn-sr-state mn-tf-none">没有找到和这条事实矛盾的原文</p>';
+            if (!scanning && !plan) html += `<div class="mn-btn-row mn-tf-more"><button class="mn-btn mn-btn-sm" data-action="tf-plan" data-wide="1">扩大范围</button><button class="mn-btn mn-btn-sm" data-action="tf-plan">重新查</button></div>`;
+        }
+        return html + textEditsHtml(c, data);
+    }
+    /** 切换聊天、清除数据之后:原文修正视图的状态只属于刚才那个聊天。 */
+    function resetTextFix() { ui.tf = newTextFix(); }
 
     // ── 长期记忆页:每节各自一支笔,只编辑这一节;保存时把其余各节的原文拼回去,走原有的整份解析(saveMemoryText) ──
     const MEM_SHOWN = SECTION_KEYS;
@@ -874,8 +993,10 @@ export function createPanel({ getCtx, onSettingsChanged }) {
     }
     /** 切换聊天:搜索词、结果、净化缓存都清掉,退出搜索视图。 */
     function resetChat() {
-        const was = ui.search.open;
+        const was = ui.search.open || ui.tf.open;
         ui.search = newSearch();
+        resetTextFix(); // 清单跟着聊天走(存在各自的聊天数据里);视图和改到一半的建议句只属于刚才那个聊天
+        ui.factEdit = null; ui.factDel = null; ui.factAdd = ''; ui.factsHint = ''; // 事实输入框里带过来还没添加的字也只属于刚才那个聊天
         clearSearchCache();
         if (was) pendingTop = 0;
         if (was && isOpen()) render();
@@ -892,6 +1013,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         let content = '';
         if (!c.chatMetadata) content = `<section class="mn-empty"><p>请先打开一个聊天。</p></section>`;
         else if (ui.search.open) content = searchPage(c);
+        else if (ui.tf.open) content = textFixPage(c);
         else if (page === 'home') content = homePage(c, s);
         else if (page === 'capsules') content = capsulesPage(c, s);
         else if (page === 'threads') content = threadsPage(c);
@@ -911,16 +1033,31 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         }).join('');
         const toastEl = root.querySelector('.mn-toast');
         toastEl.textContent = ui.toast; toastEl.classList.toggle('show', !!ui.toast);
-        if (ui.factsFocus) { // 从锚点、提醒钉过来:滚到事实块,光标落在追加的那一行末尾
+        for (const ta of root.querySelectorAll('textarea[data-grow]')) growArea(ta); // 逐条的输入框随内容长高
+        if (ui.factsFocus) { // 从锚点、提醒钉过来:滚到事实块最下面的输入框,光标落在追加的那一行末尾
             ui.factsFocus = false;
-            root.querySelector('[data-block="facts"]')?.scrollIntoView?.({ block: 'start' });
-            const ta = root.querySelector('textarea[data-edit="facts"]');
+            const ta = root.querySelector('textarea[data-edit="fact-add"]');
+            if (ta) {
+                // 自己算滚动量(理由同 mem-jump):把输入框放到主区域靠上三分之一处,上面还看得到几条已有的事实
+                body.scrollTop += ta.getBoundingClientRect().top - body.getBoundingClientRect().top - body.clientHeight / 3;
+                ta.focus({ preventScroll: true }); ta.setSelectionRange(ta.value.length, ta.value.length);
+            }
+        }
+        if (ui.factEditFocus) { // 刚点了某一条事实的笔:光标放进这一行的输入框末尾,不滚动页面
+            ui.factEditFocus = false;
+            const ta = root.querySelector('textarea[data-edit="fact"]');
             if (ta) { ta.focus({ preventScroll: true }); ta.setSelectionRange(ta.value.length, ta.value.length); }
         }
         if (ui.secFocus) { // 刚点了某一节的笔:光标放进这一节的文本框,不滚动页面
             ui.secFocus = false;
             root.querySelector('textarea[data-edit="sec"]')?.focus({ preventScroll: true });
         }
+    }
+
+    /** 多行输入框随内容长高(逐条改事实、加事实、原文修正的建议句)。 */
+    function growArea(ta) {
+        ta.style.height = 'auto';
+        ta.style.height = (ta.scrollHeight + 2) + 'px';
     }
 
     function scheduleRender() {
@@ -954,7 +1091,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                     const hit = sn != null ? sv.results.find(x => x.index === index)?.snippets[sn] : null;
                     if (hit) find = [hit.core, hit.word]; // 先找摘录的核心部分,再退到只找命中词
                     sv.last = { floor: index, sn };          // 从原文回来一眼知道看到哪了
-                }
+                } else if (el.dataset.find) find = [el.dataset.find]; // 原文修正的条目:跳到之后对准那一句(面板收起,再打开还在原来的视图)
                 const r = await jumpToFloor(c, index, { find, onStart: close });
                 if (r.ok || r.reason === 'busy') return;
                 if (!isOpen()) open(); // 指令执行失败时面板已经收起:重新打开再提示
@@ -965,7 +1102,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 const sv = ui.search;
                 if (sv.open || !c.chatMetadata) return;
                 sv.open = true; sv.backTop = body.scrollTop; pendingTop = 0;
-                ui.editingCap = null; ui.editingSec = null; ui.editingFacts = false; ui.confirmDel = null;
+                ui.editingCap = null; ui.editingSec = null; ui.factEdit = null; ui.factDel = null; ui.confirmDel = null;
                 render();
                 if (!sv.results && !sv.busy) root.querySelector('input[data-search="q"]')?.focus(); // 还没有结果:直接可以打字
                 return;
@@ -976,7 +1113,8 @@ export function createPanel({ getCtx, onSettingsChanged }) {
             case 'search-snips': ui.search.cards.add(Number(el.dataset.floor)); render(); return;
             case 'tab':
                 if (ui.search.open) { ui.search.open = false; pendingTop = el.dataset.page === page ? ui.search.backTop : 0; } // 点页签也等于关掉搜索视图
-                page = el.dataset.page; ui.editingCap = null; ui.editingSec = null; ui.editingFacts = false; ui.confirmDel = null; render(); return;
+                if (ui.tf.open) { ui.tf.open = false; pendingTop = el.dataset.page === page ? ui.tf.backTop : 0; } // 原文修正视图同理
+                page = el.dataset.page; ui.editingCap = null; ui.editingSec = null; ui.factEdit = null; ui.factDel = null; ui.confirmDel = null; render(); return;
             case 'toggle-auto': s.autoRecord = !s.autoRecord; saveSettings(c); if (s.autoRecord) kick(c, 0); render(); return;
             case 'backfill': {
                 render(); const r = await startBackfill(c); if (r?.skipped) toast('有任务正在进行'); render(); return;
@@ -992,7 +1130,8 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 if (!ui.confirmClear) { ui.confirmClear = true; render(); setTimeout(() => { ui.confirmClear = false; if (isOpen()) render(); }, 4000); return; }
                 ui.confirmClear = false;
                 const r = clearChatData(c);
-                ui.expanded.clear(); ui.editingCap = null; ui.editingSec = null; ui.editingFacts = false; ui.confirmDel = null;
+                ui.expanded.clear(); ui.editingCap = null; ui.editingSec = null; ui.factEdit = null; ui.factDel = null; ui.confirmDel = null;
+                if (!r?.skipped) resetTextFix(); // 清单跟着清掉了(改过正文的留底还在,事实块下面照旧能撤回)
                 toast(r?.skipped ? '有任务正在进行,请先停止' : `已清除${r.unhidden ? `,恢复了 ${r.unhidden} 层` : ''}`);
                 return;
             }
@@ -1036,7 +1175,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 const mem = peekData(c)?.memory;
                 if (!mem || !MEM_SHOWN.includes(el.dataset.key)) return;
                 ui.editingSec = el.dataset.key; ui.secDraft = sectionEditText(c, mem, el.dataset.key); ui.secFocus = true;
-                ui.editingFacts = false; ui.factsHint = '';
+                ui.factEdit = null; ui.factDel = null;
                 render(); return;
             }
             case 'save-sec': {
@@ -1082,9 +1221,90 @@ export function createPanel({ getCtx, onSettingsChanged }) {
                 if (t) pinToFacts(c, t.t, FACTS_PIN_HINT);
                 return;
             }
-            case 'edit-facts': ui.editingSec = null; ui.editingFacts = true; ui.factsDraft = factsOf(peekData(c)).join('\n'); ui.factsHint = ''; render(); return;
-            case 'cancel-facts': ui.editingFacts = false; ui.factsHint = ''; render(); return;
-            case 'save-facts': setFacts(c, root.querySelector('[data-edit="facts"]').value); ui.editingFacts = false; ui.factsHint = ''; render(); return;
+            // ── 事实一条一条:改、删(要确认)、加 ──
+            case 'fact-edit': {
+                const f = factsOf(peekData(c))[Number(el.dataset.k)];
+                if (f === undefined) return;
+                ui.factEdit = f; ui.factDraft = f; ui.factEditFocus = true; ui.factDel = null; ui.editingSec = null;
+                render(); return;
+            }
+            case 'fact-cancel': ui.factEdit = null; ui.factDraft = ''; render(); return;
+            case 'fact-save': {
+                const ta = root.querySelector('textarea[data-edit="fact"]');
+                const text = ta ? ta.value : ui.factDraft;
+                if (!text.trim()) { toast('内容是空的。要删掉这一条,先取消再点右边的叉'); return; }
+                if (ui.factEdit !== null) editFact(c, ui.factEdit, text);
+                ui.factEdit = null; ui.factDraft = ''; render(); return;
+            }
+            case 'fact-del': {
+                const f = factsOf(peekData(c))[Number(el.dataset.k)];
+                if (f === undefined) return;
+                ui.factDel = f; ui.factEdit = null; render(); return;
+            }
+            case 'fact-del-no': ui.factDel = null; render(); return;
+            case 'fact-del-ok': {
+                const f = factsOf(peekData(c))[Number(el.dataset.k)];
+                if (f !== undefined && f === ui.factDel) removeFact(c, f); // 只删正在确认的那一条
+                ui.factDel = null; render(); return;
+            }
+            case 'fact-add': {
+                const ta = root.querySelector('textarea[data-edit="fact-add"]');
+                const text = ta ? ta.value : ui.factAdd;
+                if (!text.trim()) return;
+                const n = addFacts(c, text);
+                ui.factAdd = ''; ui.factsHint = '';
+                if (n) render(); else toast('这几条已经有了');
+                return;
+            }
+            // ── 原文修正 ──
+            case 'tf-open': {
+                const f = factsOf(peekData(c))[Number(el.dataset.k)];
+                if (f === undefined) return;
+                const keep = ui.tf.fact === f ? ui.tf.drafts : new Map(); // 同一条事实再进来:改到一半的建议句还在
+                ui.tf = { ...newTextFix(), open: true, fact: f, drafts: keep, backTop: body.scrollTop };
+                if (textFixOf(peekData(c))?.fact !== f) ui.tf.plan = planTextFix(c, f); // 还没查过这一条:先报数,等用户点「开始」
+                pendingTop = 0;
+                render(); return;
+            }
+            case 'tf-close': ui.tf.open = false; pendingTop = ui.tf.backTop; render(); return;
+            case 'tf-plan': ui.tf.plan = planTextFix(c, ui.tf.fact, { wide: el.dataset.wide === '1' }); render(); return; // 只算不发
+            case 'tf-plan-cancel': ui.tf.plan = null; render(); return;
+            case 'tf-stop': stopTextFix(); render(); return;
+            case 'tf-start': {
+                const tv = ui.tf;
+                if (!tv.plan || !tv.plan.floors) return;
+                try {
+                    const r = await scanTextFixExclusive(c, tv.fact, { wide: tv.plan.wide });
+                    if (ui.tf !== tv) return; // 期间切了聊天
+                    if (r?.skipped) toast(r.skipped === 'busy' ? '有任务正在进行' : '聊天已变化,没有查');
+                    else {
+                        tv.plan = null; tv.drafts = new Map();
+                        toast(r.none ? '没有要读的楼' : `${r.stopped ? '已停下。' : ''}读了 ${r.floors} 楼,列出 ${r.found} 处`);
+                    }
+                } catch (err) {
+                    if (ui.tf !== tv) return;
+                    if (err?.partial) { tv.plan = null; tv.drafts = new Map(); }
+                    toast('读原文时请求失败:' + (err?.message || err?.error?.message || err) + (err?.partial ? `。之前读的 ${err.partial.floors} 楼的结果留着` : '。可以再点一次「开始」'));
+                }
+                if (isOpen()) render();
+                return;
+            }
+            case 'tf-apply': {
+                const ta = [...root.querySelectorAll('textarea[data-edit="tf-to"]')].find(x => x.dataset.id === id);
+                const text = ta ? ta.value : (ui.tf.drafts.get(id) ?? '');
+                const r = await applyTextFix(c, id, text); // 只改这一条;写之前在里面重新核对原句
+                if (r.ok) ui.tf.drafts.delete(id);
+                toast(r.ok ? `已改第 ${r.floor} 楼` : r.msg);
+                return;
+            }
+            case 'tf-skip': skipTextFix(c, id); ui.tf.drafts.delete(id); render(); return;
+            case 'tf-unskip': unskipTextFix(c, id); render(); return;
+            case 'tf-undo': {
+                const r = await undoTextFix(c, id);
+                toast(r.ok ? `已撤回第 ${r.floor} 楼的改动` : r.msg);
+                return;
+            }
+            case 'toggle-tedits': ui.teditsOpen = !ui.teditsOpen; render(); return;
             case 'pin-anchor': {
                 const a = activeAnchors(peekData(c)).find(x => x.id === id);
                 if (a) pinToFacts(c, a.k === '物品' && a.d ? `${a.t}(${a.d})` : a.t, FACTS_PIN_HINT);
@@ -1260,7 +1480,17 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         root.addEventListener('click', onClick);
         root.addEventListener('change', onChange);
         root.addEventListener('input', (e) => {
-            if (e.target?.dataset?.edit === 'facts') ui.factsDraft = e.target.value; // 重绘时编辑中的内容不丢
+            const ed = e.target?.dataset?.edit;
+            if (ed === 'fact') ui.factDraft = e.target.value;        // 重绘时编辑中的内容不丢
+            if (ed === 'fact-add') { ui.factAdd = e.target.value; if (!e.target.value.trim()) ui.factsHint = ''; } // 带过来的那条被删光了:那句提示下次重绘时也收掉
+            if (ed === 'tf-to') { // 建议句改到一半:记住草稿,并当场更新这一条的「照改」能不能点(空的、和原句一样的不能点)
+                const tid = e.target.dataset.id;
+                ui.tf.drafts.set(tid, e.target.value);
+                const it = textFixOf(peekData(ctx()))?.items.find(x => x.id === tid);
+                const btn = [...root.querySelectorAll('[data-action="tf-apply"]')].find(x => x.dataset.id === tid);
+                if (it && btn) btn.disabled = !tfValid(e.target.value, it.quote);
+            }
+            if (e.target?.dataset?.grow) growArea(e.target);
             if (e.target?.dataset?.edit === 'sec') ui.secDraft = e.target.value;
             if (e.target?.dataset?.search === 'q') ui.search.q = e.target.value;
         });
@@ -1275,7 +1505,7 @@ export function createPanel({ getCtx, onSettingsChanged }) {
     function open(p) {
         if (!host) mount();
         const wasOpen = isOpen();
-        if (p) { page = p; ui.search.open = false; }
+        if (p) { page = p; ui.search.open = false; ui.tf.open = false; }
         else if (!wasOpen && closedTop !== null) pendingTop = closedTop; // 收起再打开:回到原来的滚动位置(搜索结果看到哪了还在哪)
         closedTop = null;
         host.style.display = 'block';
@@ -1294,10 +1524,10 @@ export function createPanel({ getCtx, onSettingsChanged }) {
         try { mql?.removeEventListener?.('change', scheduleRender); } catch { /* ignore */ }
         mql = null;
         cancelAnimationFrame(raf); raf = 0;
-        ui.editingCap = null; ui.editingSec = null; ui.editingFacts = false; ui.confirmDel = null;
+        ui.editingCap = null; ui.editingSec = null; ui.factEdit = null; ui.factDel = null; ui.confirmDel = null;
     }
     function toggle() { isOpen() ? close() : open(); }
-    function goto(p) { page = p; ui.search.open = false; if (isOpen()) render(); }
+    function goto(p) { page = p; ui.search.open = false; ui.tf.open = false; if (isOpen()) render(); }
 
     return { open, close, toggle, isOpen, goto, resetChat, refresh: scheduleRender, renderNow: render };
 }

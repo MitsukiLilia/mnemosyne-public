@@ -1,6 +1,7 @@
 // 用户手写的「不会变的事实」、写札记时给副模型的参照材料、不一致提醒、按事实核对已有的记录。
 // 事实存在聊天数据顶层(data.facts),不属于 data.memory:折叠、撤销、整理锚点、删楼回退、版本链都不碰它;
 // 提醒存在 data.alerts,按事实改过的记录存在 data.fixes。三个字段都是「没有就当空」,不迁移旧数据。
+// 回聊天原文逐处修正(v0.10.0)在 textfix.js;这个文件不碰聊天正文。
 
 import { assignFloorId, ensureData, idIndex, liveMeta, peekData, resolveCapsule, scheduleSave } from './state.js';
 import { FACTS_PROMPT_LABEL, PROMPT_FACT_CHECK } from './prompts.js';
@@ -32,6 +33,56 @@ export function setFacts(ctx, lines) {
     const added = list.filter(x => !before.includes(x));
     if (added.length) autoCheckFacts(ctx, added);
     return list;
+}
+
+// ── 逐条改(面板的事实块一条一条操作;存法不变,最后都落到 setFacts) ──
+
+/**
+ * 同一条事实换了说法:把按它改过的记录(data.fixes)、原文修正的留底(data.textEdits)和清单(data.textFix)里 fact 含旧文字的,
+ * 换成新文字(只换那一段)。这样「查写错的原文」的入口和改过的记录跟着这条事实走,不会因为改了几个字就断开。
+ */
+function renameFactRefs(data, old, neu) {
+    const swap = (rec) => {
+        if (!rec || typeof rec.fact !== 'string') return;
+        const at = rec.fact.indexOf(old);
+        if (at >= 0) rec.fact = rec.fact.slice(0, at) + neu + rec.fact.slice(at + old.length);
+    };
+    for (const f of Array.isArray(data.fixes) ? data.fixes : []) swap(f);
+    for (const e of Array.isArray(data.textEdits) ? data.textEdits : []) swap(e);
+    swap(data.textFix);
+}
+
+/** 加:text 里每行算一条(空行丢掉、和已有的重复的丢掉,照 normalizeFacts),接在现有事实后面。一次加几条只触发一次核对。返回实际加了几条。 */
+export function addFacts(ctx, text) {
+    const cur = factsOf(peekData(ctx));
+    const fresh = normalizeFacts(text).filter(x => !cur.includes(x));
+    if (fresh.length) setFacts(ctx, cur.concat(fresh));
+    return fresh.length;
+}
+
+/**
+ * 改一条:只有这一条变。text 的第一行是它的新说法(记录里的旧文字跟着换,见 renameFactRefs);
+ * 输入里要是还有别的行,接在它后面各算一条新的。改成空的、或这一条已经不在了 → 不动,返回 false。
+ */
+export function editFact(ctx, old, text) {
+    const data = peekData(ctx);
+    const cur = factsOf(data);
+    const k = cur.indexOf(old);
+    const lines = normalizeFacts(text);
+    if (k < 0 || !lines.length) return false;
+    if (lines[0] !== old) renameFactRefs(data, old, lines[0]);
+    const next = cur.slice();
+    next.splice(k, 1, ...lines);
+    setFacts(ctx, next);
+    return true;
+}
+
+/** 删一条(界面上先确认过)。按它改过的记录、原文修正的留底都原样留着。删行不触发核对。 */
+export function removeFact(ctx, line) {
+    const cur = factsOf(peekData(ctx));
+    if (!cur.includes(line)) return false;
+    setFacts(ctx, cur.filter(x => x !== line));
+    return true;
 }
 
 // ── 给副模型的材料(写札记、折叠合并共用或各用) ──

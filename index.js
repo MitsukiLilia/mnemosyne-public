@@ -16,9 +16,10 @@ import { createPanel } from './ui/panel.js';
 import { resetJump } from './core/jump.js';
 import { ICON_MENU, ICON_CLOSE } from './ui/icons.js';
 import { openThreads, setThreadLit } from './core/threads.js';
+import { isOwnTextEdit } from './core/textfix.js';
 
 // 自报家门:排查「更新了却在跑旧码」时,控制台比对版本号即知真伪。
-export const MNEMO_VERSION = '0.9.4';
+export const MNEMO_VERSION = '0.10.0';
 globalThis.__MNEMO_VERSION = MNEMO_VERSION;
 console.info(`[Mnemosyne] v${MNEMO_VERSION} 已加载`);
 
@@ -38,7 +39,9 @@ let fab = null;
 
 // ── 校验结果的统一收尾 ──
 // 只做:取消失效札记的隐藏、提示、重算注入、排一次保存、催自动记录重新记。
-function handleVerify(ctx, res, label) {
+// quietFolded:这次改动是「原文修正」自己刚写的(用户点了「照改」或「撤回」)。已折叠范围照旧更新指纹,但不弹
+// 「在长期记忆覆盖范围内被改动」那句——长期记忆里那一处早已按事实改对了,没有什么要用户再去手动编辑的。其余一切照旧。
+function handleVerify(ctx, res, label, quietFolded = false) {
     if (!res.changed) { inject.refreshInject(ctx); return; } // 没坏也要重算:锚点筛选依赖最近几楼
     const s = getSettings(ctx);
     beginEvent(ctx);
@@ -46,7 +49,7 @@ function handleVerify(ctx, res, label) {
     if (res.invalidated.length) {
         pushNotice(`${label},对应记录已作废,将重新记录`);
     }
-    if (res.foldedTouched.length && !res.rolledBack && !res.pointsDropped) {
+    if (res.foldedTouched.length && !res.rolledBack && !res.pointsDropped && !quietFolded) {
         const n = res.foldedTouched[0] + 1;
         pushNotice(`第 ${Math.max(1, n)} 楼在长期记忆覆盖范围内被改动,可手动编辑长期记忆`);
     }
@@ -100,8 +103,13 @@ function onFloorChanged(index) {
     // 没读出来的聊天里改开场白、换开场白:那一楼没有我们的楼层 id,核对会把所有札记当成被删。同上,不动
     if (looksUnread(ctx, peekData(ctx))) { console.info('[Mnemosyne] 聊天看起来没有读出来,这次改动不核对记忆'); inject.refreshInject(ctx); return; }
     beginEvent(ctx);
+    // 「原文修正」自己刚改的那一楼(一次性标记,见 core/textfix.js 的 isOwnTextEdit):核对照常做,只是已折叠范围不弹提示
+    const own = isOwnTextEdit(ctx.chat[index]);
     const res = verifyFloor(ctx, index);
-    handleVerify(ctx, res, `第 ${index + 1} 楼变了`);
+    handleVerify(ctx, res, `第 ${index + 1} 楼变了`, own);
+    // 连着改同一则(已作废的)札记范围里的几楼:第一次之后札记已经不在,这里什么都不用做;
+    // 但要是自动记录正在重记这一段,它会因为楼变了放弃那一批——催一次,等它放开后重来
+    if (own && !res.changed) kick(ctx);
 }
 function onDeleted() {
     const ctx = getCtx();

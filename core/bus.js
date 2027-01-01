@@ -1,7 +1,8 @@
 // 运行状态与订阅:任务进度、最近错误、提示信息。界面只订阅这里,不轮询、不挂 DOM 观察器。
 
 export const status = {
-    busy: null,            // null | 'auto' | 'backfill' | 'rewrite' | 'fold' | 'tidy' | 'check'
+    busy: null,            // null | 'auto' | 'backfill' | 'rewrite' | 'fold' | 'tidy' | 'check' | 'textfix'
+    textfix: null,         // 「原文修正」正在读原文时:{ batch, batches, stop };平时是 null
     backfill: { running: false, stopRequested: false, done: 0, batch: 0, batches: 0, coveredTo: -1, finished: false },
     extract: { extracted: 0, llm: 0 }, // 提取模式的本次统计:直接提取了几轮、用 LLM 补记了几轮
     backlog: 0,            // 自动记录发现的未记录轮数(超出自动处理上限时,交给补建)

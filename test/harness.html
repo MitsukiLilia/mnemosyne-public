@@ -133,6 +133,13 @@ async function generateRaw({ prompt, systemPrompt, responseLength }) {
         fx.maxSeen.push(responseLength);
         fx.systems.push(systemPrompt); fx.prompts.push(prompt);
         if (fx.reject400Above != null && responseLength > fx.reject400Above) throw { error: { message: 'Bad Request' } }; // 模型不接受这么大的输出上限
+        if (systemPrompt.includes('原文勘误员')) { // v0.10.0:原文修正;tfFn(prompt, 第几次) 给 items,默认一条都不报
+            fx.calls.tf++;
+            fx.lastTf = prompt; fx.lastTfSystem = systemPrompt; fx.tfPrompts.push(prompt);
+            if (fx.onTf) await fx.onTf(prompt, fx.calls.tf);
+            if (fx.tfFail && fx.tfFail(fx.calls.tf)) throw new Error('mock: 读原文的请求失败');
+            return JSON.stringify({ items: fx.tfFn ? fx.tfFn(prompt, fx.calls.tf) : [] });
+        }
         if (systemPrompt.includes('剧情记录员')) {
             fx.calls.batch++;
             fx.lastBatch = prompt; fx.lastSystem = systemPrompt;
@@ -209,6 +216,9 @@ function makeCtx() {
         getPresetManager: () => ({ getSelectedPresetName: () => world.presetName }),
         macros: { register(name, opts) { macroReg[name] = opts; } },
         executeSlashCommandsWithOptions: world.slash, SlashCommandParser: world.parser, powerUserSettings: world.power,
+        // v0.10.0:假的「重画这一楼」「保存聊天」。重画在那一楼没渲染时抛错(插件不该在这种时候调它);world.tlog 记下调用顺序
+        updateMessageBlock(id, msg) { if (!document.querySelector(`#chat .mes[mesid="${id}"]`)) throw new Error('mock: 这一楼没有渲染'); world.tlog?.push('block:' + id); world.blockMsg = msg; },
+        saveChat: async () => { world.tlog?.push('save'); },
     };
 }
 window.SillyTavern = { getContext: makeCtx };
@@ -229,6 +239,9 @@ const purifyMod = await import('../core/purify.js');
 const llmMod = await import('../core/llm.js');
 const busMod = await import('../core/bus.js');
 api.recorderConfig.kickDelay = 0;
+// v0.10.0:记下两个事件的先后(排在插件自己的监听之后)
+eventSource.on(eventTypes.MESSAGE_EDITED, (i) => world.tlog?.push('edited:' + i));
+eventSource.on(eventTypes.MESSAGE_UPDATED, (i) => world.tlog?.push('updated:' + i));
 
 const ctxNow = () => makeCtx();
 const S = (o) => Object.assign(settingsMod.getSettings(ctxNow()), o);
@@ -268,8 +281,10 @@ async function resetWorld(opts = {}) {
         pointsFn: null, resolveFn: null, draft: null, polishFn: null, lastBatch: '', lastMerge: '', lastPolish: '', shiftsFn: null, nowFn: null, mergeExtra: null, keysFn: null,
         chapterFn: null, chapterFail: false, lastChapter: '', tidyFn: null, tidyFail: null, lastTidy: '', tidyExtra: null,
         maxSeen: [], reject400Above: null, batchRaw: null, mergeRaw: null, capsExtra: null, conflictsFn: null, systems: [], prompts: [],
-        checkFn: null, onCheck: null, checkFail: false, lastCheck: '', lastCheckSystem: '' });
-    fx.calls = { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0, check: 0 }; fx.seen = new Map(); fx.llmMs = 0;
+        checkFn: null, onCheck: null, checkFail: false, lastCheck: '', lastCheckSystem: '',
+        tfFn: null, onTf: null, tfFail: null, lastTf: '', lastTfSystem: '', tfPrompts: [] });
+    world.tlog = null;
+    fx.calls = { batch: 0, merge: 0, polish: 0, chapter: 0, tidy: 0, check: 0, tf: 0 }; fx.seen = new Map(); fx.llmMs = 0;
     world.presetName = ''; world.slash = undefined; world.parser = undefined; world.power = undefined; world.cmrs = undefined; delete extensionSettings.connectionManager; toasts.length = 0; llmMod.outputFallback.from = null;
     S({ foldThreshold: 1e9, autoRecord: true, ...opts }); // 插件默认关自动记录(装上不擅自花 token);断言按「已开启」写,这里显式打开
     floorSeq = 0;
@@ -3012,6 +3027,9 @@ function seedAlerts(kinds) {
     });
     return d.alerts;
 }
+// v0.10.0:事实块最下面的输入框(加新的、从提醒和锚点钉过来的都先在这里)
+const addBox = () => sroot().querySelector('textarea[data-edit="fact-add"]');
+const setArea = (ta, v) => { ta.value = v; ta.dispatchEvent(new Event('input', { bubbles: true })); };
 const clickBtn = async (sel) => { const el = sroot().querySelector(sel); if (!el) throw new Error('找不到 ' + sel); el.click(); await sleep(30); return el; };
 
 T('T54 首页提醒与三个按钮;事实块的编辑、钉住(不直接保存)', async () => {
@@ -3053,29 +3071,29 @@ T('T54 首页提醒与三个按钮;事实块的编辑、钉住(不直接保存)'
     check('T54.9 「不用管」:清掉这一条,别的什么都不做(事实不变、还在首页)', data().alerts.length === 2 && !data().alerts.some(a => a.id === 'al1') && JSON.stringify(data().facts) === '["故事开始于星历 300 年"]' && !!sroot().querySelector('.mn-stats'));
     // 钉住记下的
     await clickBtn('[data-action="alert-pin-was"][data-id="al0"]');
-    let ta = sroot().querySelector('textarea[data-edit="facts"]');
-    check('T54.10 「钉住记下的」:跳到长期记忆页的事实编辑框,原内容后面追加一行 about:对应那句', !!ta && ta.value === '故事开始于星历 300 年\n老陈:左眼失明' && !!sroot().querySelector('[data-block="facts"]'), ta?.value);
+    let ta = addBox();
+    check('T54.10 「钉住记下的」:跳到长期记忆页,about:对应那句 填进事实块最下面的输入框(已有的事实照旧一条一条列着)', !!ta && ta.value === '老陈:左眼失明' && sroot().querySelector('.mn-tab.active')?.dataset.page === 'memory' && [...sroot().querySelectorAll('[data-block="facts"] .mn-fact .mn-tl-t')].map(e => e.textContent).join('|') === '故事开始于星历 300 年', ta?.value);
     check('T54.11 不直接保存:data.facts 还是旧的;提醒已清掉', JSON.stringify(data().facts) === '["故事开始于星历 300 年"]' && !data().alerts.some(a => a.id === 'al0'));
     check('T54.12 光标落在追加那一行末尾', sroot().activeElement === ta && ta.selectionStart === ta.value.length && ta.selectionEnd === ta.value.length);
     check('T54.12b 钉提醒时不显示锚点那句提示', !sroot().querySelector('.mn-facts-hint'));
-    // 取消:不保存
-    await clickBtn('[data-action="cancel-facts"]');
-    check('T54.13 取消:不保存', JSON.stringify(data().facts) === '["故事开始于星历 300 年"]' && !sroot().querySelector('textarea[data-edit="facts"]'));
+    // 不点「添加」:不保存;把输入框清空就是不要了
+    setArea(ta, ''); api.panel.renderNow();
+    check('T54.13 不点「添加」就不保存;清空输入框后重绘还是空的', JSON.stringify(data().facts) === '["故事开始于星历 300 年"]' && addBox().value === '');
     // 钉住这一楼的 → 手改 → 保存
     seedAlerts(['attr']); api.panel.goto('home'); api.panel.renderNow();
     await clickBtn('[data-action="alert-pin-now"][data-id="al0"]');
-    ta = sroot().querySelector('textarea[data-edit="facts"]');
-    eq('T54.14 「钉住这一楼的」:追加 about:这一楼的说法', ta.value, '故事开始于星历 300 年\n老陈:右眼蒙着眼罩');
-    ta.value = ta.value + '(戴着眼罩)'; ta.dispatchEvent(new Event('input', { bubbles: true }));
+    ta = addBox();
+    eq('T54.14 「钉住这一楼的」:输入框里是 about:这一楼的说法', ta.value, '老陈:右眼蒙着眼罩');
+    setArea(ta, ta.value + '(戴着眼罩)');
     api.panel.renderNow(); // 编辑中重绘:内容不丢
-    eq('T54.15 编辑中重绘,输入的内容还在', sroot().querySelector('textarea[data-edit="facts"]').value, '故事开始于星历 300 年\n老陈:右眼蒙着眼罩(戴着眼罩)');
-    await clickBtn('[data-action="save-facts"]');
-    check('T54.16 点保存才写入', JSON.stringify(data().facts) === '["故事开始于星历 300 年","老陈:右眼蒙着眼罩(戴着眼罩)"]' && ext.last.value.includes('- 老陈:右眼蒙着眼罩(戴着眼罩)'), JSON.stringify(data().facts));
+    eq('T54.15 编辑中重绘,输入的内容还在', addBox().value, '老陈:右眼蒙着眼罩(戴着眼罩)');
+    await clickBtn('[data-action="fact-add"]');
+    check('T54.16 点「添加」才写入(接在已有的后面),输入框清空', JSON.stringify(data().facts) === '["故事开始于星历 300 年","老陈:右眼蒙着眼罩(戴着眼罩)"]' && ext.last.value.includes('- 老陈:右眼蒙着眼罩(戴着眼罩)') && addBox().value === '', JSON.stringify(data().facts));
     // fact 类的「改用这一楼的」
     seedAlerts(['fact']); api.panel.goto('home'); api.panel.renderNow();
     await clickBtn('[data-action="alert-pin-now"][data-id="al0"]');
-    check('T54.17 fact 的「改用这一楼的」行为相同:追加一行,不保存', sroot().querySelector('textarea[data-edit="facts"]').value.endsWith('\n老陈:右眼蒙着眼罩') && data().facts.length === 2);
-    await clickBtn('[data-action="cancel-facts"]');
+    check('T54.17 fact 的「改用这一楼的」行为相同:填进输入框,不保存', addBox().value === '老陈:右眼蒙着眼罩' && data().facts.length === 2);
+    setArea(addBox(), '');
     // date 的「改用这一楼的日期」
     seedAlerts(['date']); api.panel.goto('home'); api.panel.renderNow();
     const dcap = data().capsules.find(c => c.id === data().alerts[0].capId);
@@ -3090,19 +3108,17 @@ T('T54b 事实块:空状态、占位、编辑;锚点「钉住」', async () => {
     check('T54b.1 没有长期记忆也没有事实:事实块照样显示,是页头之后的第一块', !!sroot().querySelector('[data-block="facts"]') && sroot().querySelector('.mn-main > section')?.dataset.block === 'facts', sroot().querySelector('.mn-main').innerHTML.slice(0, 200));
     eq('T54b.2 空状态说明', sroot().querySelector('.mn-facts-empty').textContent, '写在这里的内容每次都会交给模型,并且优先于记忆里的说法。适合放不会随剧情改变的东西:外貌特征、物品的样子、只有某人能用的称呼、故事开始前的年份。');
     eq('T54b.3 条数与 token', sroot().querySelector('[data-block="facts"] .mn-sec-sub').textContent, '0 条 · 约 0 token');
-    await clickBtn('[data-action="edit-facts"]');
-    const ta = sroot().querySelector('textarea[data-edit="facts"]');
-    eq('T54b.4 占位文字:四行例子(最后两行成对)', ta.placeholder, '一行一条,例如:\n老陈左眼失明\n那只玩偶的眼睛是绣上去的,不是扣子\n故事开始时是星历 300 年,主角 18 岁\n星历 287 年(主角 5 岁)老宅失火');
-    ta.value = ' 老陈左眼失明\n\n老陈左眼失明\n星历 287 年(主角 5 岁)老宅失火 '; ta.dispatchEvent(new Event('input', { bubbles: true }));
-    await clickBtn('[data-action="save-facts"]');
-    check('T54b.5 保存后规整:去空去重', JSON.stringify(data().facts) === '["老陈左眼失明","星历 287 年(主角 5 岁)老宅失火"]' && ctxNow().chatMetadata.mnemosyne.capsules.length === 0);
-    const rows = [...sroot().querySelectorAll('[data-block="facts"] .mn-tl-t')].map(e => e.textContent);
+    const ta = addBox();
+    check('T54b.3b 没有事实时:说明下面直接是输入框和「添加」,没有整块编辑的笔', !!ta && sroot().querySelector('[data-block="facts"] [data-action="fact-add"]')?.textContent === '添加' && !sroot().querySelector('[data-action="edit-facts"]') && !sroot().querySelector('[data-block="facts"] .mn-sec-pen'));
+    eq('T54b.4 占位文字:一行,中性例子', ta.placeholder, '加一条,例如:老陈左眼失明');
+    setArea(ta, ' 老陈左眼失明\n\n老陈左眼失明\n星历 287 年(主角 5 岁)老宅失火 ');
+    await clickBtn('[data-action="fact-add"]');
+    check('T54b.5 添加:多行拆成多条,去空去重', JSON.stringify(data().facts) === '["老陈左眼失明","星历 287 年(主角 5 岁)老宅失火"]' && ctxNow().chatMetadata.mnemosyne.capsules.length === 0);
+    const rows = [...sroot().querySelectorAll('[data-block="facts"] .mn-fact .mn-tl-t')].map(e => e.textContent);
     check('T54b.6 平时逐条显示;条数与 token', rows.join('|') === '老陈左眼失明|星历 287 年(主角 5 岁)老宅失火' && /^2 条 · 约 \d+ token$/.test(sroot().querySelector('[data-block="facts"] .mn-sec-sub').textContent), sroot().querySelector('[data-block="facts"]').textContent);
-    // 清空保存 → 回到空状态
-    await clickBtn('[data-action="edit-facts"]');
-    sroot().querySelector('textarea[data-edit="facts"]').value = '  \n';
-    await clickBtn('[data-action="save-facts"]');
-    check('T54b.7 全部删掉再保存:回到空状态,注入里没有事实块', !data().facts?.length && !!sroot().querySelector('.mn-facts-empty') && !(ext.last.value || '').includes('不会变的事实'));
+    // 一条一条删到空 → 回到空状态
+    for (let k = 0; k < 2; k++) { await clickBtn('[data-action="fact-del"][data-k="0"]'); await clickBtn('[data-action="fact-del-ok"]'); }
+    check('T54b.7 全部删掉:回到空状态,注入里没有事实块', !data().facts?.length && !!sroot().querySelector('.mn-facts-empty') && !(ext.last.value || '').includes('不会变的事实'));
     // ── 锚点的「钉住」 ──
     await setupCaps(10); S({ autoRecord: false });
     await recorder.foldNowExclusive(ctxNow());
@@ -3118,18 +3134,23 @@ T('T54b 事实块:空状态、占位、编辑;锚点「钉住」', async () => {
     const before = JSON.stringify(d.memory.retired);
     const target = pins.find(b => b.dataset.id === item.id);
     target.click(); await sleep(30);
-    const ta2 = sroot().querySelector('textarea[data-edit="facts"]');
-    eq('T54b.9 点钉住:事实框里追加 t(d),物品有来历时带括号', ta2.value, `老陈左眼失明\n${item.t}(眼睛是绣上去的,耳朵垂着)`);
-    eq('T54b.10 输入框上方的提示', sroot().querySelector('.mn-facts-hint').textContent, '已把这条带过来。只留不会变的部分,删掉「现在在哪、谁拿着」这类会变的内容,再保存。');
+    const ta2 = addBox();
+    eq('T54b.9 点钉住:输入框里填进 t(d),物品有来历时带括号', ta2.value, `${item.t}(眼睛是绣上去的,耳朵垂着)`);
+    eq('T54b.10 输入框上方的提示', sroot().querySelector('.mn-facts-hint').textContent, '已把这条带过来。只留不会变的部分,删掉「现在在哪、谁拿着」这类会变的内容,再点「添加」。');
     check('T54b.11 不直接保存,原锚点不撤下、不改动', JSON.stringify(data().facts) === '["老陈左眼失明"]' && JSON.stringify(data().memory.retired) === before && memMod.activeAnchors(data()).some(a => a.id === item.id));
     check('T54b.12 光标在末尾、页面滚到事实块(焦点在输入框)', sroot().activeElement === ta2 && ta2.selectionStart === ta2.value.length);
-    await clickBtn('[data-action="cancel-facts"]');
+    setArea(ta2, '');
     // 不带 d 的锚点:只写 t
     api.panel.renderNow();
     if (sroot().querySelector('[data-action="toggle-akind"][data-kind="台词"]').getAttribute('aria-expanded') !== 'true') await clickBtn('[data-action="toggle-akind"][data-kind="台词"]');
     const quote = memMod.activeAnchors(data()).find(a => a.k === '台词');
     sroot().querySelector(`[data-action="pin-anchor"][data-id="${quote.id}"]`).click(); await sleep(30);
-    eq('T54b.13 没有来历的锚点只写 t', sroot().querySelector('textarea[data-edit="facts"]').value, `老陈左眼失明\n${quote.t}`);
+    eq('T54b.13 没有来历的锚点只写 t', addBox().value, quote.t);
+    // 输入框里已经有字时再钉一条:接在后面另起一行
+    sroot().querySelector(`[data-action="pin-anchor"][data-id="${item.id}"]`).click(); await sleep(30);
+    eq('T54b.14 输入框里已有字时再钉:接在后面另起一行', addBox().value, `${quote.t}\n${item.t}(眼睛是绣上去的,耳朵垂着)`);
+    check('T54b.15 仍然没有直接加进去', JSON.stringify(data().facts) === '["老陈左眼失明"]');
+    setArea(addBox(), '');
     api.panel.close();
 });
 
@@ -4191,8 +4212,8 @@ T('T86 伏笔页:页签与小圆点、排序、久未提起与注入一致、点
     // 钉到事实
     await clickBtn(`[data-action="th-toggle"][data-id="${L}"]`);
     await clickBtn(`[data-action="th-pin"][data-id="${L}"]`);
-    check('T86.19 钉到事实:跳到长期记忆页、事实编辑框里多了这一条、不直接保存', sroot().querySelector('.mn-tab.active')?.dataset.page === 'memory' && sroot().querySelector('textarea[data-edit="facts"]')?.value.endsWith('一起去灯塔') && !memMod.factsOf(data()).includes('一起去灯塔'));
-    await clickBtn('[data-action="cancel-facts"]');
+    check('T86.19 钉到事实:跳到长期记忆页、事实块的输入框里填进这一条、不直接保存', sroot().querySelector('.mn-tab.active')?.dataset.page === 'memory' && addBox()?.value.endsWith('一起去灯塔') && !memMod.factsOf(data()).includes('一起去灯塔'));
+    setArea(addBox(), '');
     api.panel.open('threads'); api.panel.renderNow();
     // 标为已收
     await clickBtn(`[data-action="th-close"][data-id="${L}"]`);
@@ -4268,7 +4289,7 @@ T('T87 长期记忆页:快跳标签、每节各自的笔与互斥、保存走原
     eq('T87.2 快跳标签吸在滚动区顶上', getComputedStyle(jump).position, 'sticky');
     check('T87.3 页头没有总的笔,没有整页的大文本框', !sroot().querySelector('[data-action="edit-mem"]') && !sroot().querySelector('textarea[data-edit="mem"]'));
     const pens = () => [...sroot().querySelectorAll('.mn-sec-h .mn-sec-pen')].map(b => b.dataset.action + ':' + (b.dataset.key || ''));
-    eq('T87.4 事实和五节各一支笔', pens().join(), 'edit-facts:,edit-sec:prelude,edit-sec:people,edit-sec:now,edit-sec:timeline,edit-sec:open');
+    eq('T87.4 五节各一支笔(事实块是一条一条改,标题旁没有整块编辑的笔)', pens().join(), 'edit-sec:prelude,edit-sec:people,edit-sec:now,edit-sec:timeline,edit-sec:open');
     // 跳
     const main = sroot().querySelector('.mn-main');
     main.scrollTop = 0;
@@ -4290,7 +4311,7 @@ T('T87 长期记忆页:快跳标签、每节各自的笔与互斥、保存走原
     await clickBtn('[data-action="save-sec"]');
     let m = data().memory;
     check('T87.9 保存:只这一节变了,其余各节、前情篇章、撤下记录、线的状态原样;全文重算', m.sections.timeline === '#1 到站\n#2–3 同行\n#4 看见灯塔' && m.sections.people === before.sections.people && m.sections.now === before.sections.now && m.sections.open === before.sections.open && m.sections.prelude === before.sections.prelude
-        && JSON.stringify(m.retired) === JSON.stringify(before.retired) && m.threadAsk[`${c0.id}:10`]?.at === 5 && m.text.includes('#4 看见灯塔') && m.ts >= before.ts && !ta().length && pens().length === 6, JSON.stringify(m.sections));
+        && JSON.stringify(m.retired) === JSON.stringify(before.retired) && m.threadAsk[`${c0.id}:10`]?.at === 5 && m.text.includes('#4 看见灯塔') && m.ts >= before.ts && !ta().length && pens().length === 5, JSON.stringify(m.sections));
     // 前情按篇章:保留 ### #楼号
     await clickBtn('[data-action="edit-sec"][data-key="prelude"]');
     const pv = ta()[0].value;
@@ -4309,12 +4330,21 @@ T('T87 长期记忆页:快跳标签、每节各自的笔与互斥、保存走原
         api.panel.open('threads'); api.panel.renderNow();
         await clickBtn(`[data-action="th-toggle"][data-id="${th.id}"]`);
         await clickBtn(`[data-action="th-pin"][data-id="${th.id}"]`);
-        check('T87.13 和「不会变的事实」的编辑互斥:钉过来时这一节退出编辑', !!sroot().querySelector('textarea[data-edit="facts"]') && !ta().length && pens().length === 0);
-        await clickBtn('[data-action="cancel-facts"]');
+        check('T87.13 钉过来时这一节退出编辑(这一条填在事实块的输入框里,不算在编辑)', addBox()?.value.endsWith(th.t) && !ta().length && pens().length === 5);
+        setArea(addBox(), '');
     }
-    await clickBtn('[data-action="edit-facts"]');
-    check('T87.14 编辑事实时各节的笔都收起', pens().length === 0 && !!sroot().querySelector('textarea[data-edit="facts"]'));
-    await clickBtn('[data-action="cancel-facts"]');
+    {
+        const had = memMod.factsOf(data());
+        factsMod.setFacts(ctxNow(), [...had, '老陈左眼失明']); await api.whenIdle(); api.panel.renderNow();
+        const k = memMod.factsOf(data()).indexOf('老陈左眼失明');
+        await clickBtn(`[data-action="fact-edit"][data-k="${k}"]`);
+        check('T87.14 改某一条事实时各节的笔都收起', pens().length === 0 && !!sroot().querySelector('textarea[data-edit="fact"]'));
+        await clickBtn('[data-action="fact-cancel"]');
+        await clickBtn('[data-action="edit-sec"][data-key="open"]');
+        check('T87.14b 反过来:编辑某一节时,事实行上的笔和叉也收起', !sroot().querySelector('[data-action="fact-edit"]') && !sroot().querySelector('[data-action="fact-del"]'));
+        await clickBtn('[data-action="cancel-edit"]');
+        factsMod.setFacts(ctxNow(), had); await api.whenIdle(); api.panel.renderNow();
+    }
     await clickBtn('[data-action="edit-sec"][data-key="open"]');
     await clickBtn('[data-action="cancel-edit"]');
     check('T87.15 取消:回到显示,数据不变', !ta().length && data().memory.sections.open === '那把伞还没还');
@@ -4904,9 +4934,9 @@ T('T102 面板:「核对记录」对全部事实跑、两种结果的提示、�
     d.facts = ['甲的眼睛是灰色的', '乙的伞是红色的']; api.panel.renderNow();
     check('T102.2 有事实、非编辑状态:有「核对记录」按钮,带线条图标,没有 emoji', !!btn() && btn().textContent === '核对记录' && !!btn().querySelector('svg') && !btn().disabled);
     check('T102.3 还没改过:没有「按事实改过」一行', !sroot().querySelector('[data-action="toggle-fixes"]'));
-    await clickBtn('[data-action="edit-facts"]');
-    check('T102.4 编辑状态:不显示「核对记录」', !btn() && !!sroot().querySelector('textarea[data-edit="facts"]'));
-    await clickBtn('[data-action="cancel-facts"]');
+    await clickBtn('[data-action="fact-edit"][data-k="0"]');
+    check('T102.4 正在改某一条:不显示「核对记录」', !btn() && !!sroot().querySelector('textarea[data-edit="fact"]'));
+    await clickBtn('[data-action="fact-cancel"]');
     // 没有矛盾
     await clickBtn('[data-block="facts"] [data-action="check-facts"]'); await api.whenIdle(); await sleep(30);
     check('T102.5 手动核对:对全部事实跑', fx.calls.check === 1 && fx.lastCheck.startsWith('【要核对的事实(用户确认)】\n- 甲的眼睛是灰色的\n- 乙的伞是红色的\n\n'), fx.lastCheck.slice(0, 80));
@@ -4934,11 +4964,9 @@ T('T102 面板:「核对记录」对全部事实跑、两种结果的提示、�
     fx.onCheck = null;
     // 保存按钮走 setFacts:新增的行自动核对
     const n0 = fx.calls.check;
-    await clickBtn('[data-action="edit-facts"]');
-    const ta = sroot().querySelector('textarea[data-edit="facts"]');
-    ta.value = ta.value + '\n丙怕水';
-    await clickBtn('[data-action="save-facts"]'); await api.whenIdle(); await sleep(30);
-    check('T102.13 面板里保存事实:只拿新增的一行去核对', fx.calls.check === n0 + 1 && fx.lastCheck.includes('- 丙怕水') && !fx.lastCheck.includes('- 甲的眼睛是灰色的'), fx.lastCheck.slice(0, 60));
+    setArea(addBox(), '丙怕水');
+    await clickBtn('[data-action="fact-add"]'); await api.whenIdle(); await sleep(30);
+    check('T102.13 面板里添加事实:只拿新增的一行去核对', fx.calls.check === n0 + 1 && fx.lastCheck.includes('- 丙怕水') && !fx.lastCheck.includes('- 甲的眼睛是灰色的'), fx.lastCheck.slice(0, 60));
     // 旧数据没有 fixes 字段
     delete d.fixes; api.panel.renderNow();
     check('T102.14 没有 fixes 字段的旧数据:当空,不显示那一行', factsMod.fixesOf(d).length === 0 && factsMod.fixesOf(null).length === 0 && !more());
@@ -4958,6 +4986,593 @@ T('T103 提示词:写札记第 11、13 条、折叠规则 i 的新句子;核对�
     const K = P.PROMPT_FACT_CHECK;
     check('T103.5 核对提示词:只报直接矛盾、宁可漏、只改矛盾的那一处、输出格式', K.includes('记录核对员') && K.includes('同一个人或同一件东西的同一项固定特征,而说法相反') && K.includes('拿不准就不报,宁可漏') && K.includes('只改矛盾的那一处,其余的字原样保留') && K.includes('不补充事实里别的内容,不润色') && K.includes('{"fixes":[{"id":"编号","to":"改后的整条说法"}]}'));
     check('T103.6 新增的提示词文字只用中性说法,没有举具体的例子', !/[甲乙丙]|老陈|怀表|灯塔/.test(K) && !/褐色|灰色/.test(C + F + K));
+});
+
+// ── v0.10.0:事实块一条一条;按事实回原文逐处修正 ──
+const textfixMod = await import('../core/textfix.js');
+const TF_FACT = '甲的眼睛是灰色的';
+// [是不是用户楼, 正文]。札记:c0 = 第 1–4 楼(已折叠,looks 记过甲);c1 = 第 5–6 楼(未折叠,改正记录的 capId 指着它);
+// c2 = 第 7–10 楼(未折叠,什么都没记);第 11–12 楼没有札记;第 13 楼是酒馆原生的系统消息。
+const TF_TEXTS = [
+    [true, '我推开门,看见甲坐在窗边。'],
+    [false, '甲抬起头,褐色的眼睛里映着灯。乙撑着一把伞站在门口。'],
+    [true, '我问她在等谁。'],
+    [false, '雨停了,街上一个人也没有。'],
+    [true, '我把怀表递过去。'],
+    [false, '甲接过怀表,那双褐色的眼睛弯了弯。\n<status>甲:褐色的眼睛,心情不错</status>'],
+    [true, '我笑了笑。'],
+    [false, '阿嘉没有回答。她的眼睛是褐色的。过了一会儿,丙又说了一遍:她的眼睛是褐色的。还有那双褐色的大眼睛。'],
+    [true, '我们往灯塔走。'],
+    [false, '丙在灯塔下等着。甲用褐色的眼睛望着海。'],
+    [true, '我回头看甲。'],
+    [false, '甲眨了眨褐色的眼睛,没有说话。'],
+];
+function tfCap(d, fi, ti, extra = {}) {
+    const c = ctxNow();
+    for (let i = fi; i <= ti; i++) stateMod.assignFloorId(c, i);
+    const cap = { id: 'tc' + fi, fromId: chat[fi].extra.mnemo_id, toId: chat[ti].extra.mnemo_id, rangeHash: stateMod.rangeHash(c, fi, ti), title: `记录${fi}`, text: `第 ${fi + 1}–${ti + 1} 楼的记录`, tokens: 10, folded: false, ts: 1, points: [], ...extra };
+    d.capsules.push(cap);
+    return cap;
+}
+async function tfWorld(opts = {}) {
+    await resetWorld({ reserve: 3, ...opts }); S({ autoRecord: false });
+    TF_TEXTS.forEach(([u, t], k) => pushFloor(u, k, t));
+    chat.push({ name: 'System', is_user: false, is_system: true, mes: '甲的系统提示:褐色的眼睛', extra: {}, send_date: Date.now() });
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'chat-' + Math.random()); await api.whenIdle();
+    const d = api.ensureData(ctxNow());
+    const c0 = tfCap(d, 0, 3, { folded: true, looks: [{ who: '甲', t: '褐色的眼睛' }] });
+    const c1 = tfCap(d, 4, 5);
+    const c2 = tfCap(d, 6, 9);
+    d.memory = { sections: { prelude: '前情。', people: '### 甲/阿嘉\n特征:灰色的眼睛\n### 乙\n特征:栗色短发', now: '', timeline: '', open: '' }, retired: {}, text: '', tokens: 0, ts: 1 };
+    memMod.rebuildText(d);
+    d.facts = [TF_FACT, '乙的伞是红色的'];
+    d.fixes = [{ ts: 1, fact: TF_FACT, kind: 'cap-look', who: '甲', capId: c1.id, was: '褐色的眼睛', to: '灰色的眼睛' }];
+    return { d, c0, c1, c2 };
+}
+const TF_ITEMS = () => [
+    { floor: 2, quote: '褐色的眼睛里映着灯', to: '灰色的眼睛里映着灯' },
+    { floor: 6, quote: '那双褐色的眼睛弯了弯', to: '' },
+    { floor: '第 6 楼', quote: '甲:褐色的眼睛,心情不错', to: '甲:灰色的眼睛,心情不错' },
+    { floor: 12, quote: '不存在的一句话', to: '改了也没用' },
+    { floor: 12, quote: '  甲眨了眨褐色的眼睛 ', to: '甲眨了眨灰色的眼睛' },
+    { floor: 8, quote: '那双褐色的大眼睛', to: '那双灰色的大眼睛' },
+    { floor: 2, quote: '乙撑着一把伞站在门口', to: '乙撑着一把伞站在门口' },
+    { floor: 99, quote: '甲', to: '乙' },
+    { floor: 2, quote: '', to: '空的原句' },
+];
+const tfScope = (wide = false, line = TF_FACT) => textfixMod.textFixScope(ctxNow(), line, { wide }).floors.join();
+const tfList = () => textfixMod.textFixOf(data());
+const tfIdx = (it) => stateMod.idIndex(ctxNow(), it.floorId);
+const tfRow = (it) => [...sroot().querySelectorAll('.mn-tf-item')].find(x => x.dataset.item === it.id);
+const tfToast = () => sroot().querySelector('.mn-toast').textContent;
+/** 不经过面板直接查一次(互斥那一层照走)。 */
+const tfScan = async (opts = {}) => { const r = await recorder.scanTextFixExclusive(ctxNow(), TF_FACT, opts); await api.whenIdle(); return r; };
+
+T('T104 事实块一条一条:入口按钮只给记错过的事实、逐条改(记录里的旧文字跟着换)、逐条删(要确认)、添加(多行、去重、只核对一次)', async () => {
+    const { d } = await tfWorld();
+    d.textEdits = [{ id: 'te-x', ts: 1, floorId: 'nope', before: '旧句', after: '新句', fact: `${TF_FACT};另一条` }];
+    d.textFix = { fact: TF_FACT, ts: 1, floors: 0, items: [] };
+    api.panel.open('memory'); api.panel.renderNow();
+    const rows = () => [...sroot().querySelectorAll('[data-block="facts"] .mn-fact')];
+    const acts = (r) => [...r.querySelectorAll('button')].map(b => b.dataset.action).join();
+    check('T104.1 每条一行;记错过的那条右边依次是「查写错的原文」、笔、叉,没记错过的只有笔和叉', rows().length === 2 && acts(rows()[0]) === 'tf-open,fact-edit,fact-del' && acts(rows()[1]) === 'fact-edit,fact-del', rows().map(acts).join('|'));
+    const fixBtn = rows()[0].querySelector('[data-action="tf-open"]');
+    check('T104.2 入口是线条图标按钮,带说明;和聊天搜索的放大镜不是同一个图', !!fixBtn.querySelector('svg') && fixBtn.getAttribute('aria-label') === '查写错的原文' && fixBtn.innerHTML !== sroot().querySelector('.mn-head-search').innerHTML && !/\p{Extended_Pictographic}/u.test(sroot().querySelector('[data-block="facts"]').textContent));
+    check('T104.3 标题旁没有整块编辑的笔;「核对记录」「按事实改过」「原文改过」照旧在列表下面', !sroot().querySelector('[data-block="facts"] .mn-sec-pen') && !!sroot().querySelector('[data-block="facts"] [data-action="check-facts"]') && sroot().querySelector('[data-action="toggle-fixes"]').textContent === '按事实改过 1 处' && sroot().querySelector('[data-block="facts"] [data-action="toggle-tedits"]').textContent === '原文改过 1 处');
+    // 事实文字完整显示
+    const long = '老陈的怀表是铜壳的,表盖上刻着一座灯塔,表链断过一次后换成了一截黑色的细绳,走时每天慢两分钟,他从来不去调它';
+    d.facts.push(long); api.panel.renderNow();
+    eq('T104.4 长的事实完整显示,不截断', rows()[2].querySelector('.mn-tl-t').textContent, long);
+    d.facts.pop(); api.panel.renderNow();
+    // 改一条
+    await clickBtn('[data-action="fact-edit"][data-k="0"]');
+    let ta = sroot().querySelector('textarea[data-edit="fact"]');
+    check('T104.5 点笔:这一行原地变成输入框(原文),下面「保存」「取消」;同一时间只有一个;焦点在里面', sroot().querySelectorAll('textarea[data-edit="fact"]').length === 1 && ta.value === TF_FACT && ta.closest('.mn-fact') === rows()[0] && [...rows()[0].querySelectorAll('button')].map(b => b.textContent).join() === '保存,取消' && sroot().activeElement === ta);
+    check('T104.6 改的时候别的行的笔和叉、入口按钮、各节的笔、「核对记录」都收起', !sroot().querySelector('[data-action="fact-edit"]') && !sroot().querySelector('[data-action="fact-del"]') && !sroot().querySelector('[data-action="tf-open"]') && !sroot().querySelector('.mn-sec-pen') && !sroot().querySelector('[data-action="check-facts"]'));
+    setArea(ta, '甲的眼睛是灰色的,很亮'); api.panel.renderNow();
+    eq('T104.7 重绘时正在改的字不丢', sroot().querySelector('textarea[data-edit="fact"]').value, '甲的眼睛是灰色的,很亮');
+    await clickBtn('[data-action="fact-cancel"]');
+    check('T104.8 取消:不保存', d.facts.join('|') === `${TF_FACT}|乙的伞是红色的` && !sroot().querySelector('textarea[data-edit="fact"]'));
+    await clickBtn('[data-action="fact-edit"][data-k="0"]');
+    setArea(sroot().querySelector('textarea[data-edit="fact"]'), '   ');
+    await clickBtn('[data-action="fact-save"]');
+    check('T104.9 改成空的:不保存、不删,仍在编辑,有提示', d.facts[0] === TF_FACT && !!sroot().querySelector('textarea[data-edit="fact"]') && tfToast().includes('内容是空的'));
+    const NEW = '甲的眼睛是浅灰色的';
+    setArea(sroot().querySelector('textarea[data-edit="fact"]'), NEW);
+    await clickBtn('[data-action="fact-save"]'); await api.whenIdle(); await sleep(20);
+    check('T104.10 保存:只有这一条变了,位置不变', d.facts.join('|') === `${NEW}|乙的伞是红色的`, d.facts.join('|'));
+    check('T104.11 三处记录里的旧文字跟着换(只换那一段)', d.fixes[0].fact === NEW && d.textEdits[0].fact === `${NEW};另一条` && d.textFix.fact === NEW, JSON.stringify([d.fixes[0].fact, d.textEdits[0].fact, d.textFix.fact]));
+    check('T104.12 改了字之后入口按钮还在这一行', acts(rows()[0]) === 'tf-open,fact-edit,fact-del' && textfixMod.fixesForFact(d, NEW).length === 1 && textfixMod.fixesForFact(d, TF_FACT).length === 0);
+    check('T104.13 改了字的行算新增:自动核对一次,只核对这一行', fx.calls.check === 1 && fx.lastCheck.includes(`- ${NEW}\n`) && !fx.lastCheck.includes('- 乙的伞是红色的'), fx.lastCheck.slice(0, 80));
+    // 一次核对多行时 fact 是拼起来的:按包含判断
+    d.fixes[0].fact = `别的事实;${NEW}`; api.panel.renderNow();
+    check('T104.14 fact 是几行拼起来的:按「包含这一行」判断,入口照样出现', acts(rows()[0]) === 'tf-open,fact-edit,fact-del' && acts(rows()[1]) === 'fact-edit,fact-del');
+    // 删:要确认
+    await clickBtn('[data-action="fact-del"][data-k="1"]');
+    check('T104.15 点叉:这一行原地变成「删除这一条? 删除 / 取消」,还没删', rows()[1].textContent.replace(/\s+/g, '') === '乙的伞是红色的删除这一条?删除取消' && d.facts.length === 2, rows()[1].textContent);
+    await clickBtn('[data-action="fact-del-no"]');
+    check('T104.16 取消:没删', d.facts.length === 2 && !sroot().querySelector('.mn-fact-del'));
+    const nCheck = fx.calls.check;
+    await clickBtn('[data-action="fact-del"][data-k="1"]');
+    await clickBtn('[data-action="fact-del-ok"]'); await api.whenIdle();
+    check('T104.17 点「删除」才删;删行不触发核对', d.facts.join('|') === NEW && fx.calls.check === nCheck);
+    // 加:多行拆成多条、去重、只核对一次
+    setArea(addBox(), ` 丙怕水\n\n丁不吃辣 \n${NEW}\n丙怕水`);
+    await clickBtn('[data-action="fact-add"]'); await api.whenIdle(); await sleep(20);
+    check('T104.18 添加:每行一条,空行和重复的丢掉,接在后面', d.facts.join('|') === `${NEW}|丙怕水|丁不吃辣` && addBox().value === '', d.facts.join('|'));
+    check('T104.19 一次加多条只核对一次(两行一起)', fx.calls.check === nCheck + 1 && fx.lastCheck.includes('- 丙怕水\n- 丁不吃辣\n') && !fx.lastCheck.includes(`- ${NEW}`), fx.lastCheck.slice(0, 80));
+    setArea(addBox(), '丙怕水');
+    await clickBtn('[data-action="fact-add"]'); await api.whenIdle();
+    check('T104.20 全是已有的:不加、不核对,有提示', d.facts.length === 3 && fx.calls.check === nCheck + 1 && tfToast() === '这几条已经有了');
+    // 删掉记错过的那条:记录原样留着
+    await clickBtn('[data-action="fact-del"][data-k="0"]');
+    await clickBtn('[data-action="fact-del-ok"]'); await api.whenIdle();
+    check('T104.21 删一条事实:按它改过的记录、原文改动的留底原样留着', !d.facts.includes(NEW) && d.fixes.length === 1 && d.textEdits.length === 1 && !sroot().querySelector('[data-action="tf-open"]'));
+    // 核心函数:改一条时输入里带了别的行
+    factsMod.setFacts(ctxNow(), ['一', '二']); await api.whenIdle();
+    factsMod.editFact(ctxNow(), '一', '一改\n一补'); await api.whenIdle();
+    check('T104.22 改一条时多写了几行:第一行是它的新说法,其余接在它后面各算一条', data().facts.join('|') === '一改|一补|二' && factsMod.editFact(ctxNow(), '不存在', 'x') === false && factsMod.removeFact(ctxNow(), '不存在') === false);
+    check('T104.23 存法不变:data.facts 仍是字符串数组', Array.isArray(data().facts) && data().facts.every(x => typeof x === 'string'));
+    api.panel.close();
+});
+
+T('T105 圈楼:名字表、默认范围的三部分、只要角色回复楼、名字筛选、扩大范围、分批', async () => {
+    const { d, c0, c1 } = await tfWorld();
+    const tg = textfixMod.textFixTargets(d, TF_FACT);
+    check('T105.1 名字表 = who 并上人物块里同一个人的全部别名;旧说法去重', tg.names.join() === '甲,阿嘉' && tg.was.join() === '甲:褐色的眼睛' && tg.fixes.length === 1, JSON.stringify(tg));
+    eq('T105.2 默认范围:capId 那则札记的楼 + 记过外貌的札记(已折叠也算)的楼 + 没有札记的楼;只留写到名字的角色回复', tfScope(), '1,5,11');
+    check('T105.3 用户楼(第 1、11 楼写到了甲)不读;酒馆原生的系统消息(第 13 楼)不读;没写到名字的角色回复(第 4 楼)不读', !tfScope().split(',').some(x => ['0', '10', '12', '3'].includes(x)) && chat[0].mes.includes('甲') && chat[12].mes.includes('甲') && chat[12].is_system);
+    // 三部分各自生效
+    const capId = d.fixes[0].capId;
+    delete d.fixes[0].capId;
+    eq('T105.4 去掉 capId:那则札记的楼不在默认范围里了', tfScope(), '1,11');
+    d.fixes[0].capId = capId;
+    const looks = c0.looks; delete c0.looks;
+    eq('T105.5 已折叠札记不再记着这个人的外貌:它的楼不在默认范围里了', tfScope(), '5,11');
+    c0.looks = looks;
+    const c3 = tfCap(d, 10, 11);
+    eq('T105.6 最后两楼被札记盖住之后:不再算「没有札记的楼」', tfScope(), '1,5');
+    d.capsules.splice(d.capsules.indexOf(c3), 1);
+    // 被本插件隐藏的楼照样算角色回复
+    chat[5].is_system = true; stateMod.markHidden(ctxNow(), chat[5].extra.mnemo_id);
+    eq('T105.7 被本插件隐藏的楼(已记录的旧楼)照样读', tfScope(), '1,5,11');
+    stateMod.unmarkHidden(ctxNow(), chat[5].extra.mnemo_id); chat[5].is_system = false;
+    // 扩大范围
+    eq('T105.8 扩大范围:所有角色回复楼里写到名字表里任何一个名字的(第 8 楼只写了别名)', tfScope(true), '1,5,7,9,11');
+    // 名字只出现在思维链里:不读
+    world.power = { reasoning: { auto_parse: true, prefix: '<think>', suffix: '</think>' } };
+    const m3 = chat[3].mes; chat[3].mes = `<think>甲应该还在等。</think>${m3}`;
+    eq('T105.9 名字只出现在思维链里的楼不读(按去掉思维链之后的文字筛)', tfScope(true), '1,5,7,9,11');
+    chat[3].mes = m3; world.power = undefined;
+    // 物品:同一件物品的全部 key
+    delete c0.looks;
+    c0.points = [{ id: `${c0.id}:0`, k: '物品', t: '乙的伞', key: '伞/雨伞', d: '黑色长柄伞', at: c0.toId }];
+    d.fixes.push({ ts: 2, fact: '乙的伞是红色的', kind: 'item', who: '伞', capId: c1.id, was: '黑色长柄伞', to: '红色长柄伞' });
+    const tg2 = textfixMod.textFixTargets(d, '乙的伞是红色的');
+    check('T105.10 物品:名字表 = who 并上同一件物品的全部 key;带外观的物品必留点所在的札记算进默认范围', tg2.names.join() === '伞,雨伞' && tg2.was.join() === '伞:黑色长柄伞' && tfScope(false, '乙的伞是红色的') === '1', JSON.stringify(tg2) + tfScope(false, '乙的伞是红色的'));
+    d.fixes.pop(); c0.points = []; c0.looks = looks;
+    // 没有改正记录的事实:圈不出楼
+    check('T105.11 没有改正记录的事实:名字表是空的,一楼都不读', textfixMod.textFixTargets(d, '乙的伞是红色的').names.length === 0 && tfScope(true, '乙的伞是红色的') === '' && textfixMod.fixesForFact(d, '').length === 0);
+    // 报数与分批:沿用写札记的分批(token 预算 + 每批条数上限)
+    const p1 = textfixMod.planTextFix(ctxNow(), TF_FACT);
+    check('T105.12 报数:要读 3 楼、1 次请求;只算不发', p1.floors === 3 && p1.batches === 1 && p1.wide === false && fx.calls.tf === 0, JSON.stringify(p1));
+    S({ batchMaxRounds: 2 });
+    check('T105.13 每批条数上限跟「补建每批轮数上限」走:5 楼分 3 次', textfixMod.planTextFix(ctxNow(), TF_FACT, { wide: true }).batches === 3 && textfixMod.planTextFix(ctxNow(), TF_FACT).batches === 2);
+    S({ batchMaxRounds: 12, batchBudgetRatio: 0.05 });
+    const big = chat[1].mes; chat[1].mes = big + '灯'.repeat(450);
+    check('T105.14 token 预算跟写札记的那套走:一楼就占满预算时单独成批', textfixMod.planTextFix(ctxNow(), TF_FACT).batches === 2, String(textfixMod.planTextFix(ctxNow(), TF_FACT).batches));
+    chat[1].mes = big; S({ batchBudgetRatio: 0.4 });
+});
+
+T('T106 原文修正视图:不点「开始」不发请求;请求的材料;本地核对;清单的存法与显示', async () => {
+    const { d } = await tfWorld();
+    world.power = { reasoning: { auto_parse: true, prefix: '<think>', suffix: '</think>' } };
+    chat[1].mes = `<think>这里要写她抬头,映着灯。</think>${chat[1].mes}`;
+    S({ recordLang: 'ja' });
+    api.panel.open('memory'); api.panel.renderNow();
+    await clickBtn('[data-action="tf-open"][data-k="0"]');
+    const main = () => sroot().querySelector('.mn-main');
+    check('T106.1 点入口:主区域换成「原文修正」视图,有返回;页签栏还在', !!main().querySelector('.mn-tf-bar [data-action="tf-close"]') && main().querySelector('.mn-tf-title').textContent === '原文修正' && !main().querySelector('[data-block="facts"]') && sroot().querySelectorAll('.mn-tab').length === 5);
+    check('T106.2 写明查的是哪条事实、记录里曾经记成什么', main().querySelector('.mn-tf-fact').textContent.includes(TF_FACT) && main().querySelector('.mn-tf-fact').textContent.includes('甲:褐色的眼睛'));
+    check('T106.3 先报数:「要读 3 楼,大约分 1 次请求」,有「开始」', main().querySelector('.mn-tf-plan p').textContent === '要读 3 楼,大约分 1 次请求。' && main().querySelector('[data-action="tf-start"]')?.textContent === '开始');
+    await sleep(60); await api.whenIdle();
+    check('T106.4 不点「开始」:不发请求、不占互斥、不写任何数据', fx.calls.tf === 0 && fx.prompts.length === 0 && status.busy === null && !d.textFix && !d.textEdits);
+    // 开始
+    fx.tfFn = TF_ITEMS;
+    const mes0 = chat.map(m => m.mes).join('\u0001'), sw0 = JSON.stringify(chat.map(m => m.swipes));
+    await clickBtn('[data-action="tf-start"]'); await api.whenIdle(); await sleep(40);
+    eq('T106.5 点了「开始」:发 1 次请求', fx.calls.tf, 1);
+    check('T106.6 提示词是新的那一条,不接记录语言的说明', fx.lastTfSystem === promptsMod.PROMPT_TEXT_FIX && !fx.lastTfSystem.includes('语言:凡是由你自由书写'));
+    const raw5 = TF_TEXTS[5][1];
+    check('T106.7 材料:事实、旧说法、带楼号的原文', fx.lastTf.startsWith(`【事实(用户确认)】\n- ${TF_FACT}\n\n【记录里曾经记成】\n- 甲:褐色的眼睛\n\n【原文】\n【第 2 楼】\n${TF_TEXTS[1][1]}\n\n【第 6 楼】\n${raw5}\n\n【第 12 楼】\n${TF_TEXTS[11][1]}`), fx.lastTf);
+    check('T106.8 原文只去掉思维链,标签和块原样留着;没圈进来的楼不在里面', !fx.lastTf.includes('<think>') && !fx.lastTf.includes('这里要写她抬头') && fx.lastTf.includes('<status>甲:褐色的眼睛,心情不错</status>') && !fx.lastTf.includes('【第 8 楼】') && !fx.lastTf.includes('【第 1 楼】') && !fx.lastTf.includes('系统提示'));
+    check('T106.9 读原文、出清单这一步不碰聊天正文', chat.map(m => m.mes).join('\u0001') === mes0 && JSON.stringify(chat.map(m => m.swipes)) === sw0);
+    // 本地核对
+    const list = tfList(), its = list.items;
+    check('T106.10 清单:fact、ts、读了几楼', list.fact === TF_FACT && list.ts > 0 && list.floors === 3 && !d.textEdits);
+    eq('T106.11 楼号不在这一批的丢掉、to 等于 quote 的丢掉、空原句丢掉;其余 5 条都留着', its.map(it => `${tfIdx(it) + 1}:${it.quote}`).join('|'), '2:褐色的眼睛里映着灯|6:那双褐色的眼睛弯了弯|6:甲:褐色的眼睛,心情不错|12:不存在的一句话|12:甲眨了眨褐色的眼睛');
+    check('T106.12 原样恰好一处 → 可替换(首尾多了空白的去掉再比);零处 → 不可替换但保留;to 为空 → 保留', its.map(it => it.canReplace).join() === 'true,true,true,false,true' && its[1].to === '' && its[0].to === '灰色的眼睛里映着灯');
+    check('T106.13 每条有 id、state = open,楼用 floorId 记(不是下标)', its.every(it => it.id && it.state === 'open' && typeof it.floorId === 'string' && it.floorId === chat[tfIdx(it)].extra.mnemo_id && !('floor' in it)) && new Set(its.map(it => it.id)).size === 5);
+    check('T106.14 思维链里也有这一句时原文里就是两处:不可替换(核对按整楼的 mes 原文)', textfixMod.verifyTextFixItems(ctxNow(), [{ i: 1, msg: chat[1] }], { items: [{ floor: 2, quote: '褐色的眼睛里映着灯', to: '灰' }] })[0].canReplace === true
+        && textfixMod.verifyTextFixItems(ctxNow(), [{ i: 1, msg: chat[1] }], { items: [{ floor: 2, quote: '映着灯', to: '映着月亮' }] })[0].canReplace === false);
+    const v = (items) => textfixMod.verifyTextFixItems(ctxNow(), [{ i: 7, msg: chat[7] }, { i: 5, msg: chat[5] }], { items });
+    check('T106.15 两处 → 不可替换但保留;跨行的原句 → 不可替换;同一楼同一句报两遍只留一条;建议句里的换行压掉', v([{ floor: 8, quote: '她的眼睛是褐色的', to: '她的眼睛是灰色的' }])[0].canReplace === false
+        && v([{ floor: 6, quote: '弯了弯。\n<status>甲', to: '弯了弯。<status>甲甲' }])[0].canReplace === false
+        && v([{ floor: 8, quote: '那双褐色的大眼睛', to: 'a' }, { floor: 8, quote: '那双褐色的大眼睛', to: 'b' }]).length === 1
+        && v([{ floor: 8, quote: '那双褐色的大眼睛', to: '那双灰色的\n大眼睛' }])[0].to === '那双灰色的大眼睛' && textfixMod.oneLine(' gray\n eyes ') === 'gray eyes');
+    check('T106.16 等待期间那一楼被删、挪了位置:这一条丢掉;返回的不是清单也不出错', textfixMod.verifyTextFixItems(ctxNow(), [{ i: 7, msg: chat[5] }], { items: [{ floor: 8, quote: '那双褐色的眼睛弯了弯', to: 'x' }] }).length === 0 && textfixMod.verifyTextFixItems(ctxNow(), [{ i: 7, msg: chat[7] }], { items: 'oops' }).length === 0 && textfixMod.verifyTextFixItems(ctxNow(), [], null).length === 0);
+    // 显示
+    const rows = [...main().querySelectorAll('.mn-tf-item')];
+    check('T106.17 按楼号顺序逐条列出;楼号可点', rows.map(r => r.querySelector('.mn-tf-head .mn-floor')?.textContent).join() === '第 2 楼,第 6 楼,第 6 楼,第 12 楼,第 12 楼' && rows[0].querySelector('.mn-tf-head .mn-floor').dataset.floor === '1' && rows[0].querySelector('.mn-tf-head .mn-floor').dataset.find === '褐色的眼睛里映着灯');
+    const r0 = tfRow(its[0]);
+    check('T106.18 可替换的条目:原句只读、建议句在输入框里、三个动作', r0.querySelector('.mn-tf-q').textContent === '原句褐色的眼睛里映着灯' && r0.querySelector('textarea[data-edit="tf-to"]').value === '灰色的眼睛里映着灯' && [...r0.querySelectorAll('.mn-btn-row button')].map(b => b.textContent).join() === '照改,不改,跳到这一楼' && !r0.querySelector('[data-action="tf-apply"]').disabled);
+    const r1 = tfRow(its[1]);
+    check('T106.19 to 为空:输入框空着,注明可以自己写,「照改」不能点', r1.querySelector('textarea').value === '' && r1.querySelector('.mn-tf-noto').textContent === '模型没有给出建议,可以自己写。' && r1.querySelector('[data-action="tf-apply"]').disabled === true);
+    setArea(r1.querySelector('textarea'), '那双褐色的眼睛弯了弯');
+    const sameDisabled = r1.querySelector('[data-action="tf-apply"]').disabled;
+    setArea(r1.querySelector('textarea'), '那双灰色的眼睛弯了弯');
+    check('T106.20 输入框非空且和原句不同才能点「照改」', sameDisabled === true && r1.querySelector('[data-action="tf-apply"]').disabled === false);
+    api.panel.renderNow();
+    eq('T106.21 重绘时改到一半的建议句不丢', tfRow(its[1]).querySelector('textarea').value, '那双灰色的眼睛弯了弯');
+    const r3 = tfRow(its[3]);
+    check('T106.22 不可替换的条目:没有输入框和「照改」,写明只能过去手改,留「跳到这一楼」「不改」', !r3.querySelector('textarea') && !r3.querySelector('[data-action="tf-apply"]') && r3.querySelector('.mn-tf-cant').textContent === '原句在这一楼里对不上(或不止一处),只能过去手改。' && [...r3.querySelectorAll('.mn-btn-row button')].map(b => b.textContent).join() === '跳到这一楼,不改');
+    check('T106.23 没有「全部照改」', !/全部照改|全部替换/.test(main().textContent) && main().querySelectorAll('[data-action="tf-apply"]').length === 4);
+    check('T106.24 查完之后有「扩大范围」,不再显示报数', !!main().querySelector('[data-action="tf-plan"][data-wide="1"]') && !main().querySelector('[data-action="tf-start"]'));
+    // 不改
+    await clickBtn(`[data-action="tf-skip"][data-id="${its[3].id}"]`);
+    const order = [...main().querySelectorAll('.mn-tf-item')].map(r => r.dataset.item);
+    check('T106.25 「不改」:标成 skipped,收到列表底部,只剩「放回去再看」,正文不动', its[3].state === 'skipped' && order[order.length - 1] === its[3].id && [...tfRow(its[3]).querySelectorAll('button:not(.mn-floor)')].map(b => b.dataset.action).join() === 'tf-unskip' && chat.map(m => m.mes).join('\u0001') === mes0);
+    // 扩大范围:同样先报数再等点
+    const n1 = fx.calls.tf;
+    await clickBtn('[data-action="tf-plan"][data-wide="1"]'); await sleep(40); await api.whenIdle();
+    check('T106.26 点「扩大范围」:先报数(5 楼),不发请求;提示上一次的清单还有几条没处理', fx.calls.tf === n1 && main().querySelector('.mn-tf-plan p').textContent.includes('要读 5 楼,大约分 1 次请求。') && main().querySelector('.mn-tf-warn').textContent === '上一次的清单里还有 4 条没处理,开始后会被这一次的清单盖掉。' && tfList().items.length === 5);
+    await clickBtn('[data-action="tf-plan-cancel"]');
+    check('T106.27 取消:清单还在,没有发请求', fx.calls.tf === n1 && tfList().items.length === 5 && !main().querySelector('[data-action="tf-start"]'));
+    await clickBtn('[data-action="tf-plan"][data-wide="1"]');
+    fx.tfFn = () => [{ floor: 8, quote: '那双褐色的大眼睛', to: '那双灰色的大眼睛' }, { floor: 8, quote: '她的眼睛是褐色的', to: '她的眼睛是灰色的' }];
+    await clickBtn('[data-action="tf-start"]'); await api.whenIdle(); await sleep(40);
+    check('T106.28 扩大范围点了「开始」才发;读的是全部写到名字的角色回复;清单只留最近一次查的', fx.calls.tf === n1 + 1 && fx.lastTf.includes('【第 8 楼】') && fx.lastTf.includes('【第 10 楼】') && tfList().floors === 5 && tfList().items.map(it => it.canReplace).join() === 'true,false');
+    // 清单为空
+    await clickBtn('[data-action="tf-plan"]');
+    fx.tfFn = () => [];
+    await clickBtn('[data-action="tf-start"]'); await api.whenIdle(); await sleep(40);
+    check('T106.29 清单为空:「没有找到和这条事实矛盾的原文」,保留「扩大范围」', main().querySelector('.mn-tf-none')?.textContent === '没有找到和这条事实矛盾的原文' && !!main().querySelector('[data-action="tf-plan"][data-wide="1"]') && tfList().items.length === 0);
+    // 返回
+    await clickBtn('[data-action="tf-close"]');
+    check('T106.30 返回:回到长期记忆页', !!main().querySelector('[data-block="facts"]') && !main().querySelector('.mn-tf-bar'));
+    world.power = undefined;
+    api.panel.close();
+});
+
+T('T107 照改:只换那一处、swipes 当前格同步、留底、两个事件和保存;带 $ 的建议句;改过的建议句;点之前那一楼变了', async () => {
+    const { d, c0 } = await tfWorld();
+    fx.tfFn = TF_ITEMS;
+    chat[1].swipes = ['别的版本:褐色的眼睛里映着灯。', chat[1].mes, '第三个版本']; chat[1].swipe_id = 1;
+    chat[5].swipes = ['新聊天里留着宏的原稿 {{user}}']; chat[5].swipe_id = 0; // 当前格和正文不一样
+    api.panel.open('memory'); api.panel.renderNow();
+    await clickBtn('[data-action="tf-open"][data-k="0"]');
+    await clickBtn('[data-action="tf-start"]'); await api.whenIdle(); await sleep(40);
+    const its = tfList().items;
+    removeChatDom();
+    world.tlog = [];
+    const before = chat[1].mes, others = chat.map((m, i) => (i === 1 ? '' : m.mes)).join('\u0001');
+    const hash0 = c0.rangeHash;
+    status.notices = [];
+    await clickBtn(`[data-action="tf-apply"][data-id="${its[0].id}"]`); await api.whenIdle();
+    const at = before.indexOf('褐色的眼睛里映着灯');
+    check('T107.1 正文只有那一处变了(前后缀整串比对)', chat[1].mes === before.slice(0, at) + '灰色的眼睛里映着灯' + before.slice(at + '褐色的眼睛里映着灯'.length) && chat[1].mes.length === before.length && chat.map((m, i) => (i === 1 ? '' : m.mes)).join('\u0001') === others, chat[1].mes);
+    check('T107.2 swipes 当前那一格同步成新正文,别的格不变', chat[1].swipes[1] === chat[1].mes && chat[1].swipes[0] === '别的版本:褐色的眼睛里映着灯。' && chat[1].swipes[2] === '第三个版本' && chat[1].swipe_id === 1 && chat[1].swipes.length === 3);
+    const e0 = d.textEdits?.[0];
+    check('T107.3 留底一条:id、ts、floorId、before、after、fact', d.textEdits.length === 1 && !!e0.id && e0.ts > 0 && e0.floorId === chat[1].extra.mnemo_id && e0.before === '褐色的眼睛里映着灯' && e0.after === '灰色的眼睛里映着灯' && e0.fact === TF_FACT, JSON.stringify(d.textEdits));
+    check('T107.4 清单里这条标成 done、记下实际写进去的句子', its[0].state === 'done' && its[0].applied === '灰色的眼睛里映着灯');
+    eq('T107.5 顺序照酒馆自己编辑消息:MESSAGE_EDITED → MESSAGE_UPDATED → 保存聊天;这一楼没渲染在页面上,不调重画、不报错', world.tlog.join(), 'edited:1,updated:1,save');
+    check('T107.6 已折叠范围:札记的 rangeHash 更新了,不弹「在长期记忆覆盖范围内被改动」', c0.rangeHash !== hash0 && c0.rangeHash === stateMod.rangeHash(ctxNow(), 0, 3) && !hasNotice('在长期记忆覆盖范围内被改动') && d.capsules.includes(c0), JSON.stringify(status.notices));
+    const r0 = tfRow(its[0]);
+    check('T107.7 已改的条目显示改前 → 改后,带「撤回」;没有「照改」了', [...r0.querySelectorAll('.mn-tf-q')].map(x => x.textContent).join('|') === '改前褐色的眼睛里映着灯|改后灰色的眼睛里映着灯' && r0.querySelector('[data-action="tf-undo"]')?.dataset.id === e0.id && !r0.querySelector('[data-action="tf-apply"]') && tfToast() === '已改第 2 楼');
+    // 这一楼渲染在页面上:调重画
+    buildChatDom(chat.length);
+    world.tlog = [];
+    // 建议句里带 $&、$1:原样写进去;用户改过建议句:写进去的是改过的
+    const DOLLAR = '甲:灰色的眼睛 $& $1 $$ $` 心情不错';
+    setArea(tfRow(its[2]).querySelector('textarea'), DOLLAR);
+    const b5 = chat[5].mes;
+    await clickBtn(`[data-action="tf-apply"][data-id="${its[2].id}"]`); await api.whenIdle();
+    check('T107.8 建议句里带 $&、$1、$$:原样写进去(状态栏块里的那一句)', chat[5].mes === b5.replace('甲:褐色的眼睛,心情不错', () => DOLLAR) && chat[5].mes.includes(`<status>${DOLLAR}</status>`) && its[2].applied === DOLLAR, chat[5].mes);
+    check('T107.9 用户改过建议句:写进去的是改过的,留底记的也是', d.textEdits[1].after === DOLLAR && d.textEdits[1].before === '甲:褐色的眼睛,心情不错' && its[2].to === '甲:灰色的眼睛,心情不错');
+    check('T107.10 swipes 当前格和旧正文不一样:不动 swipes', chat[5].swipes.length === 1 && chat[5].swipes[0] === '新聊天里留着宏的原稿 {{user}}');
+    check('T107.11 这一楼渲染在页面上:在两个事件之间重画这一楼(传的是这一楼的下标和消息对象)', world.tlog.join() === 'edited:5,block:5,updated:5,save' && world.blockMsg === chat[5], world.tlog.join());
+    // 点「照改」之前那一楼被手改了:原句没了
+    const it4 = its[4];
+    chat[11].mes = '甲眨了眨眼睛,没有说话。';
+    const nE = d.textEdits.length; world.tlog = [];
+    await clickBtn(`[data-action="tf-apply"][data-id="${it4.id}"]`); await api.whenIdle();
+    check('T107.12 点之前原句没了:不写,条目变成不可替换,有提示;不发事件、不留底', chat[11].mes === '甲眨了眨眼睛,没有说话。' && it4.canReplace === false && it4.state === 'open' && d.textEdits.length === nE && world.tlog.length === 0 && tfToast().includes('这一楼在这期间变了') && !tfRow(it4).querySelector('[data-action="tf-apply"]'), tfToast());
+    // 原句变成两处
+    const it1 = its[1];
+    chat[5].mes = chat[5].mes + '那双褐色的眼睛弯了弯。';
+    const b5b = chat[5].mes;
+    const r = await textfixMod.applyTextFix(ctxNow(), it1.id, '那双灰色的眼睛弯了弯');
+    check('T107.13 点之前原句变成两处:不写,条目变成不可替换', r.ok === false && r.reason === 'changed' && chat[5].mes === b5b && it1.canReplace === false && d.textEdits.length === nE);
+    // 其它不写的情况
+    it1.canReplace = true; chat[5].mes = b5b.slice(0, -'那双褐色的眼睛弯了弯。'.length);
+    const b5c = chat[5].mes;
+    const rEmpty = await textfixMod.applyTextFix(ctxNow(), it1.id, ' \n ');
+    const rSame = await textfixMod.applyTextFix(ctxNow(), it1.id, '那双褐色的眼睛弯了弯');
+    const rNone = await textfixMod.applyTextFix(ctxNow(), 'no-such', 'x');
+    const rDone = await textfixMod.applyTextFix(ctxNow(), its[0].id, '再改一次');
+    check('T107.14 空的、和原句相同的、清单里没有的、已经改过的:都不写', rEmpty.reason === 'empty' && rSame.reason === 'same' && rNone.reason === 'missing' && rDone.reason === 'missing' && chat[5].mes === b5c && d.textEdits.length === nE);
+    const rNl = await textfixMod.applyTextFix(ctxNow(), it1.id, '那双灰色的\n眼睛弯了弯');
+    check('T107.15 建议句里的换行压掉再写(原句本来不跨行)', rNl.ok === true && chat[5].mes === b5c.replace('那双褐色的眼睛弯了弯', '那双灰色的眼睛弯了弯') && d.textEdits[nE].after === '那双灰色的眼睛弯了弯');
+    // 楼被删了
+    d.textFix.items.push({ id: 'tf-gone', floorId: 'nope', quote: '不在了的一句', to: '改', canReplace: true, state: 'open' });
+    api.panel.renderNow();
+    const gone = [...sroot().querySelectorAll('.mn-tf-item')].find(x => x.dataset.item === 'tf-gone');
+    const rGone = await textfixMod.applyTextFix(ctxNow(), 'tf-gone', '改');
+    check('T107.16 楼已经被删了的条目:灰掉,写明「这一楼已经不在了」,没有动作;硬调也不写', gone.dataset.state === 'gone' && gone.classList.contains('off') && gone.textContent.includes('这一楼已经不在了') && !gone.querySelector('button') && rGone.reason === 'gone');
+    // 两道拦:这一楼开着编辑框、酒馆正在生成 → 不写(写了会被冲掉,留底却显示已改)
+    {
+        const recM = await import('../core/recorder.js');
+        d.textFix.items.push({ id: 'tf-blk', floorId: chat[5].extra.mnemo_id, quote: '那双灰色的眼睛弯了弯', to: '那双浅灰色的眼睛弯了弯', canReplace: true, state: 'open' });
+        const mesEl = document.querySelector('#chat .mes[mesid="5"]');
+        const ta = document.createElement('textarea'); ta.className = 'edit_textarea'; mesEl.appendChild(ta);
+        const bB = chat[5].mes, nB = d.textEdits.length; world.tlog = [];
+        const rEd = await textfixMod.applyTextFix(ctxNow(), 'tf-blk', '那双浅灰色的眼睛弯了弯');
+        const blkItem = d.textFix.items.find(x => x.id === 'tf-blk');
+        check('T107.17 这一楼开着编辑框:不写、不留底、不发事件,条目仍可替换', rEd.ok === false && rEd.reason === 'editing' && chat[5].mes === bB && d.textEdits.length === nB && world.tlog.length === 0 && blkItem.state === 'open' && blkItem.canReplace === true);
+        const lastEdit = d.textEdits[d.textEdits.length - 1];
+        const rUndoEd = await textfixMod.undoTextFix(ctxNow(), lastEdit.id);
+        check('T107.18 开着编辑框时撤回也不写', rUndoEd.ok === false && rUndoEd.reason === 'editing' && chat[5].mes === bB && d.textEdits.length === nB);
+        ta.remove();
+        recM.setGenerating(true);
+        const rGen = await textfixMod.applyTextFix(ctxNow(), 'tf-blk', '那双浅灰色的眼睛弯了弯');
+        recM.setGenerating(false);
+        check('T107.19 酒馆正在生成:不写', rGen.ok === false && rGen.reason === 'busy' && chat[5].mes === bB && d.textEdits.length === nB && world.tlog.length === 0);
+        // 「不改」点错了可以放回去
+        const okSkip = textfixMod.skipTextFix(ctxNow(), 'tf-blk');
+        api.panel.renderNow();
+        const rowS = [...sroot().querySelectorAll('.mn-tf-item')].find(x => x.dataset.item === 'tf-blk');
+        const hasBack = !!rowS.querySelector('[data-action="tf-unskip"]');
+        const okBack = textfixMod.unskipTextFix(ctxNow(), 'tf-blk');
+        check('T107.20 「不改」之后有「放回去再看」,放回后回到待处理;正文始终没动', okSkip && hasBack && okBack && blkItem.state === 'open' && chat[5].mes === bB);
+        check('T107.21 写过正文后聊天打上 tainted(和酒馆自己编辑消息一致)', ctxNow().chatMetadata.tainted === true);
+        d.textFix.items = d.textFix.items.filter(x => x.id !== 'tf-blk');
+        api.panel.renderNow();
+    }
+    // 留底上限
+    d.textEdits = Array.from({ length: 100 }, (_, i) => ({ id: 'old' + i, ts: i, floorId: 'nope', before: 'a', after: 'b', fact: TF_FACT }));
+    it4.canReplace = true; chat[11].mes = TF_TEXTS[11][1];
+    await textfixMod.applyTextFix(ctxNow(), it4.id, '甲眨了眨灰色的眼睛');
+    check('T107.17 留底只留最新 100 条', d.textEdits.length === 100 && d.textEdits[0].id === 'old1' && d.textEdits[99].after === '甲眨了眨灰色的眼睛');
+    removeChatDom();
+    api.panel.close();
+});
+
+T('T108 撤回:正常撤回;那一楼又变了不撤;清单被盖掉只撤正文;「原文改过 M 处」;跳到这一楼', async () => {
+    const { d, c0 } = await tfWorld();
+    fx.tfFn = TF_ITEMS;
+    chat[1].swipes = ['别的版本', chat[1].mes]; chat[1].swipe_id = 1;
+    api.panel.open('memory'); api.panel.renderNow();
+    await clickBtn('[data-action="tf-open"][data-k="0"]');
+    await clickBtn('[data-action="tf-start"]'); await api.whenIdle(); await sleep(40);
+    const its = tfList().items;
+    const orig1 = chat[1].mes, orig5 = chat[5].mes;
+    await clickBtn(`[data-action="tf-apply"][data-id="${its[0].id}"]`); await api.whenIdle();
+    await clickBtn(`[data-action="tf-apply"][data-id="${its[2].id}"]`); await api.whenIdle();
+    check('T108.0 前置:改了两处', d.textEdits.length === 2 && chat[1].mes !== orig1 && chat[5].mes !== orig5);
+    // 视图里的「原文改过 M 处」
+    const more = () => sroot().querySelector('.mn-main [data-action="toggle-tedits"]');
+    check('T108.1 视图里有「原文改过 2 处」,默认收起', more()?.textContent === '原文改过 2 处' && !sroot().querySelector('.mn-tedits'));
+    await clickBtn('[data-action="toggle-tedits"]');
+    const lines = [...sroot().querySelectorAll('.mn-tedits .mn-tedit')];
+    check('T108.2 展开:改前 → 改后、第几楼可点、撤回(最新的在前)', lines.length === 2 && lines[0].querySelector('.mn-fix').textContent === '第 6 楼甲:褐色的眼睛,心情不错 → 甲:灰色的眼睛,心情不错' && lines[1].querySelector('.mn-floor').dataset.floor === '1' && lines[1].querySelector('.mn-floor').dataset.find === '灰色的眼睛里映着灯' && lines.every(l => l.querySelector('[data-action="tf-undo"]')?.textContent === '撤回'), lines.map(l => l.textContent).join('|'));
+    // 正常撤回(从条目上点)
+    world.tlog = []; status.notices = [];
+    const e0 = d.textEdits[0];
+    await clickBtn(`.mn-tf-item [data-action="tf-undo"][data-id="${e0.id}"]`); await api.whenIdle();
+    check('T108.3 撤回:正文回到改之前(整串相等),swipes 当前格同步回去,别的格不变', chat[1].mes === orig1 && chat[1].swipes[1] === orig1 && chat[1].swipes[0] === '别的版本');
+    check('T108.4 撤回后这笔留底删掉,清单里那条回到待处理(又可以「照改」)', d.textEdits.length === 1 && !d.textEdits.includes(e0) && its[0].state === 'open' && its[0].canReplace === true && !('applied' in its[0]) && !!tfRow(its[0]).querySelector('[data-action="tf-apply"]') && tfToast() === '已撤回第 2 楼的改动');
+    check('T108.5 撤回同样发两个事件、存聊天;已折叠范围不弹那句通知、rangeHash 跟着更新', world.tlog.join() === 'edited:1,updated:1,save' && !hasNotice('在长期记忆覆盖范围内被改动') && c0.rangeHash === stateMod.rangeHash(ctxNow(), 0, 3));
+    // 撤回前那一楼又变了
+    const e1 = d.textEdits[0];
+    chat[5].mes = chat[5].mes.replace('甲:灰色的眼睛,心情不错', '甲:灰色的眼睛,心情很好');
+    const changed = chat[5].mes; world.tlog = [];
+    await clickBtn(`.mn-tedits [data-action="tf-undo"][data-id="${e1.id}"]`); await api.whenIdle();
+    check('T108.6 撤回前那一楼又变了(改后的那句已经不在):不撤、有提示,留底还在', chat[5].mes === changed && d.textEdits.includes(e1) && its[2].state === 'done' && world.tlog.length === 0 && tfToast() === '这一楼后来又变了,撤不回去,可以跳过去手改');
+    chat[5].mes = changed.replace('甲:灰色的眼睛,心情很好', '甲:灰色的眼睛,心情不错') + '甲:灰色的眼睛,心情不错';
+    const twice = chat[5].mes;
+    const r2 = await textfixMod.undoTextFix(ctxNow(), e1.id);
+    check('T108.7 改后的那句变成两处:同样不撤', r2.ok === false && r2.reason === 'changed' && chat[5].mes === twice);
+    chat[5].mes = twice.slice(0, -'甲:灰色的眼睛,心情不错'.length);
+    // 清单已经被别的事实盖掉:只撤正文
+    d.textFix = { fact: '别的事实', ts: 9, floors: 1, items: [{ id: 'tf-other', floorId: chat[11].extra.mnemo_id, quote: '甲眨了眨褐色的眼睛', to: 'x', canReplace: true, state: 'open' }] };
+    const r3 = await textfixMod.undoTextFix(ctxNow(), e1.id);
+    check('T108.8 清单已经被别的事实盖掉:只撤正文,那份清单不动', r3.ok === true && chat[5].mes === orig5 && d.textEdits.length === 0 && d.textFix.items.length === 1 && d.textFix.items[0].state === 'open');
+    const r4 = await textfixMod.undoTextFix(ctxNow(), 'no-such');
+    check('T108.9 找不到的留底:不动', r4.ok === false && r4.reason === 'missing' && chat[5].mes === orig5);
+    // 事实块里的「原文改过 M 处」、跳到这一楼
+    d.textFix = { fact: TF_FACT, ts: 9, floors: 1, items: [{ id: 'tf-j', floorId: chat[11].extra.mnemo_id, quote: '甲眨了眨褐色的眼睛', to: '甲眨了眨灰色的眼睛', canReplace: true, state: 'open' }] };
+    await textfixMod.applyTextFix(ctxNow(), 'tf-j', '甲眨了眨灰色的眼睛');
+    api.panel.open('memory'); api.panel.renderNow();
+    const inFacts = sroot().querySelector('[data-block="facts"] [data-action="toggle-tedits"]');
+    check('T108.10 事实块「按事实改过 N 处」旁边也有「原文改过 1 处」,展开后能撤回', inFacts?.textContent === '原文改过 1 处' && !!sroot().querySelector('[data-block="facts"] [data-action="toggle-fixes"] ~ [data-action="toggle-tedits"]') && !!sroot().querySelector('[data-block="facts"] .mn-tedits [data-action="tf-undo"]'));
+    await clickBtn('[data-block="facts"] .mn-tedits [data-action="tf-undo"]'); await api.whenIdle();
+    check('T108.11 在事实块里点撤回:正文换回去,清单里那条回到待处理', chat[11].mes === TF_TEXTS[11][1] && d.textEdits.length === 0 && d.textFix.items[0].state === 'open' && !sroot().querySelector('[data-action="toggle-tedits"]'));
+    // 跳到这一楼:面板收起,再打开回到这个视图、清单还在
+    world.slash = fakeSlash(); world.parser = { commands: { 'chat-jump': {} } };
+    buildChatDom(chat.length);
+    await clickBtn('[data-action="tf-open"][data-k="0"]');
+    await clickBtn('.mn-tf-item .mn-btn[data-action="jump"]'); await sleep(350);
+    check('T108.12 「跳到这一楼」:调酒馆的跳转指令,面板收起', world.slash.calls.length === 1 && world.slash.calls[0].text === '/chat-jump 11' && !api.panel.isOpen());
+    api.panel.open(); api.panel.renderNow();
+    check('T108.13 再打开面板:还在原文修正视图,清单还在', !!sroot().querySelector('.mn-tf-bar') && sroot().querySelectorAll('.mn-tf-item').length === 1);
+    await clickBtn('.mn-tab[data-page="home"]');
+    check('T108.14 点页签:离开原文修正视图', !sroot().querySelector('.mn-tf-bar') && !!sroot().querySelector('.mn-stats'));
+    jumpMod.resetJump(); removeChatDom(); world.slash = undefined; world.parser = undefined;
+    api.panel.close();
+});
+
+T('T109 自己改动触发的核对:已折叠范围不弹通知;未折叠范围札记作废并重记;连改同一范围两楼;正在重记时又改一楼', async () => {
+    const { d, c0, c1, c2 } = await tfWorld({ reserve: 1 }); // 保留区只留最后一楼:第 7–10 楼那两轮作废后可以被自动记录重记
+    const mk = (id, i, quote, to) => ({ id, floorId: chat[i].extra.mnemo_id, quote, to, canReplace: true, state: 'open' });
+    d.textFix = { fact: TF_FACT, ts: 1, floors: 5, items: [
+        mk('a', 1, '褐色的眼睛里映着灯', '灰色的眼睛里映着灯'), mk('b', 5, '那双褐色的眼睛弯了弯', '那双灰色的眼睛弯了弯'),
+        mk('c', 7, '那双褐色的大眼睛', '那双灰色的大眼睛'), mk('e', 9, '甲用褐色的眼睛望着海', '甲用灰色的眼睛望着海'),
+    ] };
+    // 对照:用户自己手改已折叠范围里的楼,照旧弹那句通知
+    status.notices = [];
+    chat[3].mes = chat[3].mes + '(手改)';
+    await eventSource.emit(eventTypes.MESSAGE_EDITED, 3); await api.whenIdle();
+    check('T109.1 对照:用户手改已折叠范围里的楼,照旧弹「在长期记忆覆盖范围内被改动」', hasNotice('第 1 楼在长期记忆覆盖范围内被改动'), JSON.stringify(status.notices));
+    status.notices = [];
+    const h0 = c0.rangeHash;
+    const ra = await textfixMod.applyTextFix(ctxNow(), 'a', '灰色的眼睛里映着灯'); await api.whenIdle();
+    check('T109.2 自己改的、在已折叠范围:rangeHash 更新,不弹那句通知,札记还在、仍是已折叠', ra.ok && c0.rangeHash !== h0 && c0.rangeHash === stateMod.rangeHash(ctxNow(), 0, 3) && !hasNotice('在长期记忆覆盖范围内被改动') && d.capsules.includes(c0) && c0.folded, JSON.stringify(status.notices));
+    // 一次性标记:发完事件就撤掉,之后别人对这一楼的改动照常处理
+    check('T109.3 标记是一次性的:事件发完就撤掉', textfixMod.isOwnTextEdit(chat[1]) === false);
+    chat[1].mes = chat[1].mes + '(后来又手改)';
+    await eventSource.emit(eventTypes.MESSAGE_EDITED, 1); await api.whenIdle();
+    check('T109.4 之后用户再手改同一楼:不会被当成自己的改动,通知照常弹', hasNotice('在长期记忆覆盖范围内被改动'));
+    // 标记只认「同一个消息对象、正文还是我们写的那一份」:别的楼在我们发事件期间被改,不会被吞
+    status.notices = [];
+    let sawOwn = null, sawOther = null;
+    const probe = (i) => { if (i === 9 && sawOwn === null) { sawOwn = textfixMod.isOwnTextEdit(chat[9]); sawOther = textfixMod.isOwnTextEdit(chat[1]); } };
+    eventSource.on(eventTypes.MESSAGE_EDITED, probe);
+    // 未折叠范围:连着改同一则札记范围里的两楼(自动记录关着,先看作废)
+    const rc = await textfixMod.applyTextFix(ctxNow(), 'c', '那双灰色的大眼睛'); await api.whenIdle();
+    check('T109.5 自己改的、在未折叠范围:那则札记作废,通知照旧', rc.ok && !d.capsules.includes(c2) && hasNotice('对应记录已作废,将重新记录'), JSON.stringify(status.notices));
+    const nCaps = d.capsules.length;
+    const re = await textfixMod.applyTextFix(ctxNow(), 'e', '甲用灰色的眼睛望着海'); await api.whenIdle();
+    check('T109.6 连着改同一范围的第二楼:札记已经不在,什么都不用做,不出错', re.ok && d.capsules.length === nCaps && chat[9].mes.includes('甲用灰色的眼睛望着海') && d.textEdits.length === 3 && status.error === null);
+    check('T109.7 发事件期间:标记只认刚改的那一楼(同一个对象、同一份正文),别的楼不算', sawOwn === true && sawOther === false);
+    // 打开自动记录:作废的那一段被重记
+    fx.calls.batch = 0; fx.mergePairs = true; // 假模型把两轮并成一则札记:重记出来的札记盖住第 7–10 楼
+    S({ autoRecord: true }); recorder.kick(ctxNow(), 0); await api.whenIdle();
+    const again = d.capsules.find(c => idxOfCap(c).fi === 6);
+    check('T109.8 作废的那一段由自动记录重记(读到的是改后的正文)', fx.calls.batch === 1 && !!again && idxOfCap(again).ti === 9 && !again.folded && fx.lastBatch.includes('那双灰色的大眼睛') && fx.lastBatch.includes('甲用灰色的眼睛望着海'), `${fx.calls.batch} ${fx.lastBatch.slice(0, 80)}`);
+    // 未折叠范围 + 自动记录开着:改一楼 → 作废 → 重记;正在重记时又改了同一范围的另一楼 → 那一批作废重来
+    d.textFix.items.push(mk('c2', 7, '她的眼睛是褐色的。过了一会儿', '她的眼睛是灰色的。过了一会儿'), mk('e2', 9, '丙在灯塔下等着', '丙在灯塔下站着'));
+    fx.calls.batch = 0;
+    let during = null;
+    fx.onBatch = async (n) => { if (n === 1) { during = await textfixMod.applyTextFix(ctxNow(), 'e2', '丙在灯塔下站着'); } };
+    const rc2 = await textfixMod.applyTextFix(ctxNow(), 'c2', '她的眼睛是灰色的。过了一会儿'); await api.whenIdle(); await sleep(20); await api.whenIdle();
+    fx.onBatch = null;
+    const final = d.capsules.find(c => idxOfCap(c).fi === 6);
+    check('T109.9 改了未折叠范围里的楼:札记作废并自动重记', rc2.ok && !d.capsules.includes(again) && !!final && final !== again);
+    check('T109.10 正在重记时又改了一楼:那一批作废、重来一次,最后记下的是两处都改过的正文', during?.ok === true && fx.calls.batch === 2 && fx.lastBatch.includes('丙在灯塔下站着') && fx.lastBatch.includes('她的眼睛是灰色的。过了一会儿') && final.rangeHash === stateMod.rangeHash(ctxNow(), 6, 9) && d.capsules.filter(c => idxOfCap(c).fi === 6).length === 1 && status.error === null, `batch=${fx.calls.batch} ${JSON.stringify(during)}`);
+    check('T109.11 c1(没被改到的札记)原样', d.capsules.includes(c1) && c1.rangeHash === stateMod.rangeHash(ctxNow(), 4, 5));
+    S({ autoRecord: false });
+});
+
+T('T110 切聊天、停、请求失败、互斥、旧数据、清除数据、插件关着;提示词', async () => {
+    // ── 切聊天:进行中的扫描作废,清单跟着聊天走 ──
+    let { d } = await tfWorld();
+    fx.tfFn = TF_ITEMS;
+    const oldMeta = chatMetadata;
+    fx.onTf = async () => { chatMetadata = {}; };
+    const r1 = await tfScan();
+    check('T110.1 读原文期间切了聊天:这次扫描作废,原聊天和新聊天都没写进任何东西', r1.skipped === 'stale' && fx.calls.tf === 1 && !d.textFix && !chatMetadata.mnemosyne && status.textfix === null && status.busy === null, JSON.stringify(r1));
+    chatMetadata = oldMeta; fx.onTf = null;
+    await tfScan();
+    check('T110.2 清单存在这个聊天的数据里', tfList()?.items.length === 5 && chatMetadata.mnemosyne.textFix === tfList());
+    api.panel.open('memory'); api.panel.renderNow();
+    await clickBtn('[data-action="tf-open"][data-k="0"]');
+    const keepMeta = chatMetadata;
+    chatMetadata = {};
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'chat-other'); await api.whenIdle(); api.panel.renderNow();
+    check('T110.3 切到别的聊天:退出原文修正视图,那里没有清单', !sroot().querySelector('.mn-tf-bar') && tfList() === null);
+    chatMetadata = keepMeta;
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'chat-back'); await api.whenIdle();
+    check('T110.4 切回来:清单还在(跟着聊天走)', tfList()?.items.length === 5 && tfList().fact === TF_FACT);
+    api.panel.close();
+    // ── 停:停在第二批,第一批的清单留着 ──
+    ({ d } = await tfWorld());
+    S({ batchMaxRounds: 1 });
+    fx.tfFn = (p) => [...p.split('【原文】\n')[1].matchAll(/【第 (\d+) 楼】/g)].map(m => ({ floor: Number(m[1]), quote: '褐色', to: '灰色' }));
+    const seen = [];
+    fx.onTf = async (p, n) => { seen.push(status.textfix && { ...status.textfix }); if (n === 2) textfixMod.stopTextFix(); };
+    const r2 = await tfScan({ wide: true });
+    check('T110.5 一批一个请求、顺序发;进度写在 status.textfix 里', seen[0]?.batch === 1 && seen[0].batches === 5 && seen[1]?.batch === 2 && fx.tfPrompts[0].includes('【第 2 楼】') && !fx.tfPrompts[0].includes('【第 6 楼】') && fx.tfPrompts[1].includes('【第 6 楼】'));
+    check('T110.6 第二批时点了停:后面的批不再发,已经拿到的清单留着', r2.stopped === true && fx.calls.tf === 2 && r2.floors === 2 && tfList().floors === 2 && tfList().items.some(it => tfIdx(it) === 1) && status.textfix === null && status.busy === null, JSON.stringify(r2));
+    // ── 请求失败 ──
+    const keep = tfList();
+    fx.onTf = null; fx.calls.tf = 0;
+    fx.tfFail = (n) => n === 1;
+    let err1 = null;
+    try { await tfScan({ wide: true }); } catch (e) { err1 = e; }
+    check('T110.7 第一批就失败:上一次的清单原样留着,互斥放开', !!err1 && !err1.partial && tfList() === keep && status.busy === null && status.textfix === null);
+    fx.calls.tf = 0; fx.tfFail = (n) => n === 3;
+    let err2 = null;
+    try { await tfScan({ wide: true }); } catch (e) { err2 = e; }
+    check('T110.8 第三批失败:前两批的清单留着(err.partial 带着数)', !!err2 && err2.partial?.floors === 2 && tfList() !== keep && tfList().floors === 2 && fx.calls.tf === 3, JSON.stringify(err2?.partial));
+    fx.tfFail = null;
+    // 面板里:失败后的提示、进行中的「停」
+    S({ batchMaxRounds: 12 });
+    api.panel.open('memory'); api.panel.renderNow();
+    await clickBtn('[data-action="tf-open"][data-k="0"]');
+    await clickBtn('[data-action="tf-plan"]');
+    let midHtml = null;
+    fx.onTf = async () => { api.panel.renderNow(); const st = sroot().querySelector('[data-action="tf-stop"]'); midHtml = { stop: st?.textContent, text: sroot().querySelector('.mn-tf-plan p')?.textContent, start: !!sroot().querySelector('[data-action="tf-start"]') }; };
+    fx.tfFail = () => true;
+    await clickBtn('[data-action="tf-start"]'); await api.whenIdle(); await sleep(40);
+    check('T110.9 进行中:显示第几次请求,有「停」,没有「开始」', midHtml?.stop === '停' && midHtml.text === '正在读原文:第 1 / 1 次请求……' && midHtml.start === false, JSON.stringify(midHtml));
+    check('T110.10 面板里请求失败:提示带原因,报数还在,可以再点「开始」', tfToast().includes('读原文时请求失败') && tfToast().includes('mock: 读原文的请求失败') && !!sroot().querySelector('[data-action="tf-start"]'), tfToast());
+    fx.tfFail = null; fx.onTf = null;
+    // ── 互斥:别的任务在跑时不发 ──
+    fx.calls.tf = 0;
+    let busyRes = null;
+    fx.checkFn = () => [];
+    fx.onCheck = async () => { busyRes = await recorder.scanTextFixExclusive(ctxNow(), TF_FACT); };
+    await recorder.checkFactsExclusive(ctxNow()); await api.whenIdle();
+    check('T110.11 和核对、记录、折叠用同一把锁:别的任务在跑时不发请求', busyRes?.skipped === 'busy' && fx.calls.tf === 0);
+    fx.onCheck = null;
+    let lockSeen = null;
+    fx.onTf = async () => { lockSeen = [status.busy, (await recorder.checkFactsExclusive(ctxNow()))?.skipped]; };
+    await tfScan();
+    check('T110.12 读原文期间占着互斥(status.busy = textfix)', lockSeen?.[0] === 'textfix' && lockSeen[1] === 'busy');
+    fx.onTf = null;
+    // 这条事实已经不在了:不发
+    fx.calls.tf = 0;
+    const rGone = await recorder.scanTextFixExclusive(ctxNow(), '没有这条事实');
+    check('T110.13 事实已经不在了、或圈不出楼:不发请求', rGone.skipped === 'stale' && fx.calls.tf === 0);
+    api.panel.close();
+    // ── 插件总开关关着:入口照常显示、手动点照常能用 ──
+    ({ d } = await tfWorld());
+    S({ enabled: false });
+    fx.tfFn = TF_ITEMS;
+    api.panel.open('memory'); api.panel.renderNow();
+    check('T110.14 插件关着:入口照常显示', !!sroot().querySelector('[data-block="facts"] [data-action="tf-open"]'));
+    await clickBtn('[data-action="tf-open"][data-k="0"]');
+    await clickBtn('[data-action="tf-start"]'); await api.whenIdle(); await sleep(40);
+    const it0 = tfList().items[0];
+    await clickBtn(`[data-action="tf-apply"][data-id="${it0.id}"]`); await api.whenIdle();
+    check('T110.15 插件关着:手动点照常能查、能改', fx.calls.tf === 1 && it0.state === 'done' && chat[1].mes.includes('灰色的眼睛里映着灯') && d.textEdits.length === 1);
+    S({ enabled: true });
+    // ── 清除数据:清单清掉,留底保留 ──
+    const edits = d.textEdits;
+    sroot().querySelector('.mn-tab[data-page="settings"]').click(); await sleep(30);
+    await clickBtn('[data-action="clear-data"]'); await clickBtn('[data-action="clear-data"]');
+    const d2 = data();
+    check('T110.16 清除数据:清单清掉;正文改动的留底保留(还能撤回);事实也在', !!d2 && !d2.textFix && JSON.stringify(d2.textEdits) === JSON.stringify(edits) && d2.facts.length === 2 && d2.capsules.length === 0 && !d2.fixes, JSON.stringify(Object.keys(d2 || {})));
+    const rU = await textfixMod.undoTextFix(ctxNow(), edits[0].id);
+    check('T110.17 清除数据之后照样能撤回正文的改动', rU.ok === true && chat[1].mes === TF_TEXTS[1][1] && data().textEdits.length === 0);
+    api.panel.close();
+    // 只有留底、别的什么都没有:清除后数据对象还在(留底不丢)
+    await resetWorld({ reserve: 3 });
+    api.ensureData(ctxNow()).textEdits = [{ id: 'te1', ts: 1, floorId: 'x', before: 'a', after: 'b', fact: 'f' }];
+    recorder.clearChatData(ctxNow());
+    check('T110.18 只剩留底时清除数据:留底不丢', data()?.textEdits?.length === 1);
+    // ── 旧数据:没有这两个字段 ──
+    ({ d } = await tfWorld());
+    check('T110.19 旧数据没有 textFix、textEdits:当空;不升数据版本', textfixMod.textFixOf(d) === null && textfixMod.textEditsOf(d).length === 0 && textfixMod.textFixOf(null) === null && textfixMod.textEditsOf(null).length === 0 && textfixMod.textFixOf({ textFix: 'bad' }) === null && d.v === stateMod.DATA_VERSION);
+    api.panel.open('memory'); api.panel.renderNow();
+    check('T110.20 旧数据:面板照常显示,没有「原文改过」一行', !!sroot().querySelector('[data-block="facts"] .mn-fact') && !sroot().querySelector('[data-action="toggle-tedits"]'));
+    delete d.fixes; api.panel.renderNow();
+    check('T110.21 连 fixes 都没有的旧数据:没有入口按钮', !sroot().querySelector('[data-action="tf-open"]') && sroot().querySelectorAll('[data-block="facts"] .mn-fact').length === 2);
+    api.panel.close();
+    // ── 提示词 ──
+    const K = promptsMod.PROMPT_TEXT_FIX;
+    check('T110.22 提示词:只报直接矛盾、宁可漏、逐字照抄、只改矛盾的那几个字、块里的也报、输出格式', K.includes('原文勘误员') && K.includes('直接矛盾') && K.includes('拿不准就不报,宁可漏') && K.includes('从原文逐字照抄') && K.includes('不跨行,不包含标签') && K.includes('在这一楼里只出现一次') && K.includes('只改矛盾的那几个字') && K.includes('用 quote 本身的语言写') && K.includes('把 to 留成空字符串') && K.includes('摘要、状态栏一类块里的句子同样要报') && K.includes('一次最多 20 条') && K.includes('{"items":[{"floor":楼号,"quote":"原文里的那一句","to":"改后的那一句"}]}'));
+    check('T110.23 提示词只用中性说法,没有举具体的人和物', !/[甲乙丙]|老陈|怀表|灯塔|褐色|灰色/.test(K));
 });
 
 async function runAll() {

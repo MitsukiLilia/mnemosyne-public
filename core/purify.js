@@ -31,7 +31,8 @@ export async function ensureRegexEngine() {
 const indexOfIgnoreCase = (text, needle) => text.search(new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'));
 
 // 前缀常被写进 assistant prefill、不出现在消息体里:只要后缀在前半段出现,就把它之前的整段当思维链切掉。
-function stripReasoning(ctx, text) {
+// 导出给「原文修正」用:那里给副模型看的是只去掉思维链的原始楼层文字(不过正则、不剔标签、不去 HTML)。
+export function stripReasoning(ctx, text) {
     const r = ctx.powerUserSettings?.reasoning;
     if (!r?.auto_parse) return text;
     const pre = String(r.prefix || '').trim();

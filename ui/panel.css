@@ -253,6 +253,56 @@
 /* 「核对记录」按钮下面的说明、「按事实改过 N 处」展开后的逐条小字:只调间距,颜色沿用 .mn-hint */
 .mn-facts .mn-btn-row + .mn-hint { margin-top: 6px; }
 .mn-fixes .mn-fix { margin: 0 0 6px; overflow-wrap: anywhere; }
+/* 事实一条一行:文字完整显示,右边是「查写错的原文」(有才有)、笔、叉;点笔原地变输入框,点叉原地变确认。只用现有的颜色变量 */
+.mn-fact { min-height: 36px; }
+.mn-fact.mn-tl { align-items: flex-start; gap: 7px; }
+.mn-fact .mn-tl-t { padding: 6px 0; }
+.mn-fact.mn-tl > .mn-pearl, .mn-fact-del .mn-tl > .mn-pearl { margin-top: 14px; }
+.mn-root[data-theme="day"] .mn-fact.mn-tl-raw::before, .mn-root[data-theme="day"] .mn-fact-del .mn-tl-raw::before { margin-top: 17px; }
+.mn-fact .mn-mini { margin-right: 0; }
+.mn-fact .mn-mini + .mn-mini { margin-left: -4px; }
+.mn-fact .mn-mini:last-child { margin-right: -8px; }
+.mn-fact-fix { color: var(--accent-strong); }
+.mn-fact-editing, .mn-fact-del { padding: 4px 0 8px; }
+.mn-facts .mn-fact-ta { min-height: 40px; margin-top: 0; resize: none; overflow: hidden; }
+.mn-fact-addrow { display: flex; align-items: flex-end; gap: 8px; margin-top: 8px; }
+.mn-facts .mn-fact-add { flex: 1; min-width: 0; min-height: 40px; margin-top: 0; resize: none; overflow: hidden; }
+.mn-fact-addrow .mn-btn { flex: none; min-height: 40px; }
+.mn-facts-check { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+.mn-fact-editing .mn-btn-row { margin-top: 6px; }
+.mn-fact-ask { display: flex; align-items: center; gap: 8px; margin: 2px 0 0 14px; font-size: 13.5px; color: var(--danger); }
+.mn-fact-ask > span { flex: 1; min-width: 0; }
+/* 「原文改过 N 处」展开后的一条:小字 + 右边的「撤回」 */
+.mn-tedit { display: flex; align-items: flex-start; gap: 6px; }
+.mn-tedit .mn-fix { flex: 1; min-width: 0; line-height: 1.8; }
+.mn-tedit .mn-floor { margin-left: 0; margin-right: 6px; }
+.mn-tedit .mn-linkbtn { margin-right: -6px; }
+
+/* ── 原文修正(从某条事实旁进来,占满主区域) ── */
+.mn-tf-bar { gap: 10px; }
+.mn-tf-back svg { transform: rotate(180deg); }
+.mn-tf-title { font-size: 17px; font-weight: 600; color: var(--title); letter-spacing: .04em; }
+.mn-tf-q { margin: 0 0 6px; font-size: 14.5px; line-height: 1.7; color: var(--text); overflow-wrap: anywhere; }
+.mn-tf-q small, .mn-tf-to small { display: block; font-size: 11.5px; line-height: 1.5; color: var(--text2); letter-spacing: .04em; }
+.mn-tf-fact { padding: 0 0 8px; border-bottom: 1px solid var(--line); }
+.mn-tf-fact .mn-hint { margin-top: 2px; }
+.mn-tf-plan { padding: 10px 0; border-bottom: 1px solid var(--line-soft); font-size: 14.5px; }
+.mn-tf-plan p { margin: 0; }
+.mn-tf-plan .mn-hint { margin-top: 4px; }
+.mn-tf-warn, .mn-tf-cant { color: var(--danger); }
+.mn-tf-sum { margin: 10px 0 0; }
+.mn-tf-item { padding: 8px 0 12px; border-bottom: 1px solid var(--line-soft); }
+.mn-tf-item.off { color: var(--text2); }
+.mn-tf-item.off .mn-tf-q { color: var(--text2); }
+.mn-tf-head { display: flex; align-items: center; min-height: 36px; font-size: 14.5px; font-weight: 600; }
+.mn-tf-head .mn-floor { margin-left: 0; }
+.mn-tf-no { font-weight: 400; font-size: 13.5px; }
+.mn-tf-item .mn-tf-q { padding-left: 10px; border-left: 2px solid var(--line); }
+.mn-tf-item .mn-tf-after { border-left-color: var(--accent-strong); }
+.mn-tf-to { display: block; }
+.mn-tf-to .mn-tf-ta { min-height: 40px; margin-top: 2px; resize: none; overflow: hidden; }
+.mn-tf-item .mn-btn-row { margin-top: 8px; }
+.mn-tf-more { margin: 12px 0 4px; }
 .mn-cap-date { margin: 2px 0 0; font-size: 12.5px; color: var(--accent-strong); }
 .mn-mini-pin { margin-right: -2px; }
 

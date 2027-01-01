@@ -21,6 +21,7 @@ import {
     applyThreadReports, openThreads, pruneThreadLit, threadLine, verifyQuotes,
 } from './memory.js';
 import { checkFactsAgainstRecords, contextBlocks, dropAlertsOf, makeAlerts, pushAlerts } from './facts.js';
+import { scanTextFix, textEditsOf } from './textfix.js';
 import { extractRound, normalizeSource, sourceOf } from './extract.js';
 import { clueBlock, prescanClues } from './prescan.js';
 import { status, emitChange, pushNotice, setError, setFoldError } from './bus.js';
@@ -76,7 +77,7 @@ export function setGenerating(on) {
     status.generating = !!on;
     genStartedAt = on ? Date.now() : 0;
 }
-function isGenerating() {
+export function isGenerating() {
     // 保险:GENERATION_ENDED 万一丢了,3 分钟后不再视为生成中
     if (status.generating && Date.now() - genStartedAt > 180000) status.generating = false;
     return status.generating;
@@ -802,7 +803,7 @@ export function setSource(ctx, patch) {
 
 /**
  * 清除本聊天的全部记忆数据:先放出我们藏的楼,再删掉札记/长期记忆/锚点/版本链/补建进度。
- * 只保留用户手写的东西:「摘要来源」这项聊天设置和「不会变的事实」。任务进行中拒绝。返回 { ok, unhidden } 或 { skipped }。
+ * 只保留用户手写的东西:「摘要来源」这项聊天设置和「不会变的事实」,以及「原文修正」改过正文的留底(撤回要用)。任务进行中拒绝。返回 { ok, unhidden } 或 { skipped }。
  */
 export function clearChatData(ctx) {
     if (busy) return { skipped: 'busy' };
@@ -811,7 +812,9 @@ export function clearChatData(ctx) {
     const unhidden = restoreAll(ctx);
     const src = meta[MNEMO_KEY]?.source;
     const facts = factsOf(meta[MNEMO_KEY]); // 用户手写的,不能跟着清掉(常常是为了重新补建才清除数据)
-    if (src || facts.length) meta[MNEMO_KEY] = Object.assign(newData(), src ? { source: src } : {}, facts.length ? { facts } : {}); // 提醒随札记一起清空
+    // 「原文修正」:清单(textFix)跟着清掉;改过正文的留底(textEdits)保留——清了记忆不等于不想撤回正文的改动
+    const textEdits = textEditsOf(meta[MNEMO_KEY]);
+    if (src || facts.length || textEdits.length) meta[MNEMO_KEY] = Object.assign(newData(), src ? { source: src } : {}, facts.length ? { facts } : {}, textEdits.length ? { textEdits } : {}); // 提醒随札记一起清空
     else delete meta[MNEMO_KEY];
     resetRuntime(ctx);
     resetRecorderRuntime();
@@ -833,6 +836,12 @@ export async function tidyAnchorsExclusive(ctx) {
 export async function checkFactsExclusive(ctx, lines = null) {
     ctxRef = ctx;
     return await runExclusive('check', async () => await checkFactsAgainstRecords(ctx, lines));
+}
+
+/** 「原文修正」读原文、出清单(用户在视图里点「开始」才跑):与记录、折叠、整理锚点、核对互斥。 */
+export async function scanTextFixExclusive(ctx, line, opts = {}) {
+    ctxRef = ctx;
+    return await runExclusive('textfix', async () => await scanTextFix(ctx, line, opts));
 }
 
 /** 手动立即折叠(长期记忆页、首页折叠失败条的按钮)。先把连续失败计数清零再试:成功清掉折叠报错,失败照常记录、计数。 */
